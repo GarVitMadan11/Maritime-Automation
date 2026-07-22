@@ -39,6 +39,53 @@ function StatusPill({ status, daysLeft }) {
   )
 }
 
+function CustomsBadge({ customsStatus }) {
+  const isCleared = customsStatus === 'cleared'
+  return (
+    <span style={{
+      fontSize: 9, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
+      background: isCleared ? 'rgba(74, 222, 128, 0.12)' : 'rgba(167, 139, 250, 0.15)',
+      color: isCleared ? '#4ADE80' : '#A78BFA',
+      border: `1px solid ${isCleared ? 'rgba(74, 222, 128, 0.25)' : 'rgba(167, 139, 250, 0.3)'}`,
+      letterSpacing: '0.04em', textTransform: 'uppercase'
+    }}>
+      {isCleared ? '✓ CBP CLEARED' : '⚠ CBP HOLD'}
+    </span>
+  )
+}
+
+function FreightHoldBadge({ freightHold }) {
+  const isReleased = freightHold === 'released'
+  return (
+    <span style={{
+      fontSize: 9, fontWeight: 700, padding: '2px 6px', borderRadius: 4,
+      background: isReleased ? 'rgba(0, 245, 255, 0.1)' : 'rgba(248, 113, 113, 0.15)',
+      color: isReleased ? 'var(--primary)' : '#F87171',
+      border: `1px solid ${isReleased ? 'rgba(0, 245, 255, 0.25)' : 'rgba(248, 113, 113, 0.3)'}`,
+      letterSpacing: '0.04em', textTransform: 'uppercase'
+    }}>
+      {isReleased ? 'FREIGHT RELEASED' : 'FINANCIAL HOLD'}
+    </span>
+  )
+}
+
+function LfdProgressBar({ daysLeft }) {
+  if (daysLeft === null || daysLeft === undefined) return null
+  const percent = Math.min(100, Math.max(10, (daysLeft / 7) * 100))
+  const color = daysLeft <= 2 ? 'var(--color-error)' : daysLeft <= 4 ? 'var(--color-warning)' : 'var(--color-success)'
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3, width: '100%', maxWidth: 90 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--on-surface-muted)', fontFamily: 'var(--font-mono)' }}>
+        <span>LFD:</span>
+        <span style={{ color: color, fontWeight: 700 }}>{daysLeft}d</span>
+      </div>
+      <div style={{ height: 4, width: '100%', background: 'var(--surface-container-highest)', borderRadius: 99, overflow: 'hidden' }}>
+        <div style={{ height: '100%', width: `${percent}%`, background: color, borderRadius: 99, transition: 'width 0.3s' }} />
+      </div>
+    </div>
+  )
+}
+
 function useIsMobile(breakpoint = 768) {
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < breakpoint)
   useEffect(() => {
@@ -60,11 +107,13 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
       (r.container ?? '').toLowerCase().includes(term) ||
       (r.pod ?? '').toLowerCase().includes(term) ||
       (r.carrier ?? '').toLowerCase().includes(term) ||
+      (r.mbl ?? '').toLowerCase().includes(term) ||
+      (r.hbl ?? '').toLowerCase().includes(term) ||
       (r.id ?? '').toLowerCase().includes(term)
     return matchFilter && matchSearch
   })
 
-  const COL = '90px 140px 1fr 130px 80px'
+  const COL = '85px 160px 1fr 140px 130px 70px'
 
   return (
     <div style={{
@@ -87,7 +136,7 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
             }} />
             <input
               type="text"
-              placeholder="Search container ID, vessel, port..."
+              placeholder="Search container ID, MBL, HBL, vessel, port..."
               value={search}
               onChange={e => onSearchChange(e.target.value)}
               style={{ width: '100%', paddingLeft: 30, paddingRight: 12, height: 32, fontSize: 12 }}
@@ -133,7 +182,7 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
           padding: '10px 20px', background: 'var(--surface-container)',
           borderBottom: '1px solid var(--outline-dim)',
         }}>
-          {['Time', 'Container ID', 'Vessel / Port', 'Status', 'Accuracy'].map(h => (
+          {['Time', 'Container / B/L', 'Vessel & Terminal', 'Customs & Holds', 'Status & LFD', 'Accuracy'].map(h => (
             <span key={h} style={{
               fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
               color: 'var(--on-surface-muted)', textTransform: 'uppercase',
@@ -179,35 +228,48 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
                   {fmtTime(r.ts)}
                 </span>
 
-                {/* Container ID & Carrier */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                  <span style={{ 
-                    fontSize: 13, 
-                    fontWeight: 700, 
-                    color: r.status === 'exception' ? 'var(--color-exception)' : 'var(--primary)', 
-                    fontFamily: 'var(--font-mono)' 
-                  }}>
-                    {r.container || 'MISSING_ID'}
+                {/* Container ID, Carrier & B/L */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ 
+                      fontSize: 13, 
+                      fontWeight: 700, 
+                      color: r.status === 'exception' ? 'var(--color-exception)' : 'var(--primary)', 
+                      fontFamily: 'var(--font-mono)' 
+                    }}>
+                      {r.container || 'MISSING_ID'}
+                    </span>
+                    <span style={{
+                      fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 4,
+                      background: 'var(--surface-container-highest)', color: 'var(--on-surface-muted)',
+                    }}>{r.carrier}</span>
+                  </div>
+
+                  <span style={{ fontSize: 10, color: 'var(--on-surface-muted)', fontFamily: 'var(--font-mono)' }}>
+                    {r.mbl || 'MBL: Pending'}
                   </span>
-                  <span style={{
-                    fontSize: 9, fontWeight: 700, padding: '1px 5px', borderRadius: 4,
-                    background: 'var(--surface-container-highest)', color: 'var(--on-surface-muted)',
-                  }}>{r.carrier}</span>
                 </div>
 
-                {/* Vessel & Port */}
+                {/* Vessel, Terminal & Port */}
                 <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
                   <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--on-surface)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {r.vessel || 'Unassigned Vessel'}
                   </span>
                   <span style={{ fontSize: 11, color: 'var(--on-surface-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {r.pod || 'POD Unknown'}
+                    {r.terminal || 'APM Terminal'} · {r.pod || 'POD Unknown'}
                   </span>
                 </div>
 
-                {/* Status Pill */}
-                <div>
+                {/* Customs & Holds Badges */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                  <CustomsBadge customsStatus={r.customsStatus} />
+                  <FreightHoldBadge freightHold={r.freightHold} />
+                </div>
+
+                {/* Status Pill & LFD Progress */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' }}>
                   <StatusPill status={r.status} daysLeft={r.daysLeft} />
+                  <LfdProgressBar daysLeft={r.daysLeft} />
                 </div>
 
                 {/* Accuracy */}

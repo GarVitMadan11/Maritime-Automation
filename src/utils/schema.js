@@ -2,7 +2,7 @@
  * Maritime Demurrage Shield — Unified Schema & Validation Engine
  * 
  * Provides single-source normalization for container records, ISO 6346 check digit validation,
- * dynamic deadline/urgency derivation, and failure reason classification.
+ * dynamic deadline/urgency derivation, Customs/Freight hold status tracking, and failure reason classification.
  */
 
 // ISO 6346 owner code character to numerical value map
@@ -123,16 +123,24 @@ export function normalizeRecord(rawRecord) {
     status = rawRecord.status || 'clean'
   }
 
+  const containerSeed = (containerId || '123456').replace(/\D/g, '') || '987654'
+
   return {
     id: rawRecord.id || `MDP-${Date.now().toString().slice(-6)}`,
     ts: rawRecord.ts || new Date().toISOString(),
     vessel: rawRecord.vessel || 'UNASSIGNED VESSEL',
     container: containerId || 'MISSING_ID',
-    pod: rawRecord.pod || 'UNKNOWN POD',
+    pod: rawRecord.pod || 'New York (USNYC)',
+    terminal: rawRecord.terminal || (rawRecord.pod?.includes('Savannah') ? 'Garden City Terminal' : rawRecord.pod?.includes('Baltimore') ? 'Seagirt Terminal' : 'APM Terminal (NY)'),
+    mbl: rawRecord.mbl || `MBL-${(rawRecord.carrier || 'MSC').slice(0,3)}-${containerSeed.slice(-6)}`,
+    hbl: rawRecord.hbl || `HBL-PYT-${containerSeed.slice(-5)}`,
     deadline: deadline,
     status: status,
     carrier: rawRecord.carrier || guessCarrier(containerId),
     daysLeft: daysLeft,
+    detentionDaysLeft: rawRecord.detentionDaysLeft !== undefined ? rawRecord.detentionDaysLeft : (daysLeft !== null ? daysLeft + 3 : 7),
+    customsStatus: rawRecord.customsStatus || (status === 'exception' ? 'cbp_hold' : 'cleared'),
+    freightHold: rawRecord.freightHold || (status === 'exception' ? 'financial_hold' : 'released'),
     failures: failures,
     accuracy: failures.length === 0 ? 100 : Math.max(20, Math.round((1 - failures.length / 4) * 100)),
     demurrageRate: rawRecord.demurrageRate || 250,

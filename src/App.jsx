@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { TEST_SAFE_FIXTURES, DEMO_FIXTURES, DEMO_EMAILS, getInitialRecords } from './data/fixtures.js'
 import { normalizeRecord, calculateDashboardStats } from './utils/schema.js'
+import { LandingPage }           from './pages/LandingPage.jsx'
 import { Dashboard }            from './pages/Dashboard.jsx'
 import { Logs }                 from './pages/Logs.jsx'
 import { Health }               from './pages/Health.jsx'
@@ -9,7 +10,8 @@ import { ModeControlToolbar }   from './components/ModeControlToolbar.jsx'
 import { useReplayFeed }        from './hooks/useReplayFeed.js'
 
 const NAV = [
-  { id: 'dashboard', label: 'Dashboard',          icon: 'ti-layout-dashboard' },
+  { id: 'landing',   label: 'Product Overview',   icon: 'ti-home' },
+  { id: 'dashboard', label: 'Dashboard & Tool',   icon: 'ti-layout-dashboard' },
   { id: 'logs',      label: 'Audit Log',          icon: 'ti-file-description' },
   { id: 'health',    label: 'System Diagnostics', icon: 'ti-activity-heartbeat' },
 ]
@@ -135,7 +137,7 @@ function ProspectBadge({ clientName, onChange }) {
 
 // ── Root App ────────────────────────────────────────────────────────────────
 export default function App() {
-  const [page, setPage]               = useState('dashboard')
+  const [page, setPage]               = useState('landing') // Default landing page FIRST!
   const [mode, setMode]               = useState('test') // 'test' | 'demo'
   const [records, setRecords]         = useState([])
   const [clientName, setClientName]   = useState('')
@@ -171,6 +173,47 @@ export default function App() {
     const normalized = normalizeRecord(rawRec)
     setRecords(prev => [normalized, ...prev.filter(r => r.id !== normalized.id)])
   }, [])
+
+  const handleTestScenario = useCallback((scenario) => {
+    let testRaw
+    if (scenario === 'clean') {
+      testRaw = {
+        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
+        ts: new Date().toISOString(),
+        vessel: 'MSC MAYA',
+        container: 'MSCU1234566',
+        pod: 'New York (USNYC)',
+        deadline: new Date(Date.now() + 86400000 * 5).toISOString().split('T')[0],
+        carrier: 'MSC',
+      }
+    } else if (scenario === 'urgent') {
+      testRaw = {
+        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
+        ts: new Date().toISOString(),
+        vessel: 'MAERSK ELBA',
+        container: 'MAEU9871234',
+        pod: 'Savannah (USSAV)',
+        deadline: new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0],
+        carrier: 'MAERSK',
+      }
+    } else {
+      testRaw = {
+        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
+        ts: new Date().toISOString(),
+        vessel: 'EVER EXCEL',
+        container: 'BADID999',
+        pod: 'Baltimore (USBAL)',
+        deadline: null,
+        carrier: 'EVERGREEN',
+        failures: [
+          "container_id: 'BADID999' fails ISO 6346 checksum validation",
+          "free_time_deadline: missing — CRITICAL: demurrage penalty exposure unknown"
+        ]
+      }
+    }
+    handleIngest(testRaw)
+    setPage('dashboard')
+  }, [handleIngest])
 
   const handleResolve = useCallback((id) => {
     setRecords(prev => prev.map(r => {
@@ -237,13 +280,18 @@ export default function App() {
       }}>
         {/* Logo */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-          <i className="ti ti-anchor" style={{ fontSize: 18, color: 'var(--primary)' }} />
-          <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--on-surface)', letterSpacing: '-0.01em' }}>
-            pyTan
-          </span>
-          <span style={{ fontSize: 12, color: 'var(--on-surface-muted)', fontWeight: 400 }}>
-            / Demurrage Shield
-          </span>
+          <button
+            onClick={() => setPage('landing')}
+            style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+          >
+            <i className="ti ti-anchor" style={{ fontSize: 18, color: 'var(--primary)' }} />
+            <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--on-surface)', letterSpacing: '-0.01em' }}>
+              pyTan
+            </span>
+            <span style={{ fontSize: 12, color: 'var(--on-surface-muted)', fontWeight: 400 }}>
+              / Demurrage Shield
+            </span>
+          </button>
         </div>
 
         {/* Urgency Ticker */}
@@ -251,14 +299,49 @@ export default function App() {
           <UrgencyTicker />
         </div>
 
-        {/* Right — Prospect Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+        {/* Right — Page Switcher CTA & Prospect Badge */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
+          {page === 'landing' ? (
+            <button
+              onClick={() => setPage('dashboard')}
+              style={{
+                fontSize: 12, fontWeight: 700, padding: '5px 14px',
+                borderRadius: 'var(--radius-full)', background: 'var(--primary)',
+                color: 'var(--on-primary)', border: 'none', cursor: 'pointer',
+                letterSpacing: '0.02em', display: 'flex', alignItems: 'center', gap: 6,
+                boxShadow: '0 0 12px var(--primary-glow)'
+              }}
+            >
+              Open Tool &amp; Dashboard →
+            </button>
+          ) : (
+            <button
+              onClick={() => setPage('landing')}
+              style={{
+                fontSize: 11, fontWeight: 600, padding: '4px 12px',
+                borderRadius: 'var(--radius-full)', background: 'var(--surface-container-high)',
+                color: 'var(--on-surface-muted)', border: '1px solid var(--outline-dim)', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', gap: 6
+              }}
+            >
+              ← Product Overview
+            </button>
+          )}
+
           <ProspectBadge clientName={clientName} onChange={setClientName} />
         </div>
       </header>
 
       {/* ── Main Content ── */}
       <main style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
+        {page === 'landing' && (
+          <LandingPage
+            onLaunchDashboard={() => setPage('dashboard')}
+            onSwitchMode={handleSwitchMode}
+            mode={mode}
+            onTestScenario={handleTestScenario}
+          />
+        )}
         {page === 'dashboard' && (
           <Dashboard
             records={records}

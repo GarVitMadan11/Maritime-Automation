@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { CARRIER_COLORS } from '../data/seed.js'
 
 const STATUS_LABELS = {
@@ -45,6 +46,9 @@ function PipelineStep({ icon, label, done, failed, last }) {
 }
 
 export function RecordDetail({ record, onClose, onResolve, onDismiss }) {
+  const [showDisputeModal, setShowDisputeModal] = useState(false)
+  const [disputeCopied, setDisputeCopied]     = useState(false)
+
   if (!record) return (
     <div style={{
       height: '100%', display: 'flex', flexDirection: 'column',
@@ -60,12 +64,42 @@ export function RecordDetail({ record, onClose, onResolve, onDismiss }) {
   const carrierColor = CARRIER_COLORS[record.carrier] ?? '#555'
   const isException = record.status === 'exception'
 
+  const disputeText = `RE: FORMAL DEMURRAGE DISPUTE & WAIVER NOTICE
+TO: ${record.carrier} Disputes Desk / Terminal Billing Dept.
+CONTAINER ID: ${record.container || 'MISSING_ID'}
+MASTER B/L: ${record.mbl || 'N/A'}
+VESSEL/VOYAGE: ${record.vessel || 'N/A'}
+TERMINAL / POD: ${record.terminal || 'APM Terminal'} (${record.pod || 'USNYC'})
+CALCULATED LFD: ${fmt(record.deadline)}
+
+Pursuant to the Ocean Shipping Reform Act of 2022 (OSRA 2022) and FMC 46 CFR Part 541 rules, we formally dispute any assessment of demurrage penalties accrued on container ${record.container || 'MISSING_ID'}.
+
+REASON FOR DISPUTE:
+1. Terminal appointment slots were unavailable or locked prior to Last Free Day.
+2. Incomplete or delayed carrier arrival notice documentation (Ingestion ID: ${record.id}).
+3. CBP/Customs audit verification status: ${record.customsStatus?.toUpperCase() || 'CLEARED'}.
+
+We request an immediate waiver of disputed fees ($${record.demurrageRate * 3} estimated). Equipment is ready for prompt drayage dispatch upon terminal gate release.
+
+Signed,
+Compliance & Legal Desk, pyTan Demurrage Shield Platform`
+
+  const copyDispute = () => {
+    navigator.clipboard.writeText(disputeText)
+    setDisputeCopied(true)
+    setTimeout(() => setDisputeCopied(false), 2000)
+  }
+
   const fields = [
-    { icon: 'ti-ship',     label: 'Vessel / Voyage',     val: record.vessel,                        mono: false },
-    { icon: 'ti-box',      label: 'Container Number',    val: record.container ?? 'NOT FOUND',      mono: true,  missing: !record.container },
-    { icon: 'ti-anchor',   label: 'Port of Discharge',   val: record.pod ?? '—',                   mono: false },
-    { icon: 'ti-calendar', label: 'Last Free Day (LFD)', val: fmt(record.deadline),                 mono: false, missing: !record.deadline },
-    { icon: 'ti-clock',    label: 'Received At',         val: `${fmt(record.ts)} · ${fmtTime(record.ts)} UTC`, mono: false },
+    { icon: 'ti-ship',          label: 'Vessel / Voyage',     val: record.vessel,                        mono: false },
+    { icon: 'ti-box',           label: 'Container Number',    val: record.container ?? 'NOT FOUND',      mono: true,  missing: !record.container },
+    { icon: 'ti-file-text',     label: 'Master B/L (MBL)',    val: record.mbl || '—',                   mono: true },
+    { icon: 'ti-file-description', label: 'House B/L (HBL)',  val: record.hbl || '—',                   mono: true },
+    { icon: 'ti-anchor',        label: 'Terminal & Port',     val: `${record.terminal || 'APM'} (${record.pod || 'USNYC'})`, mono: false },
+    { icon: 'ti-shield-check',  label: 'Customs Clearance',   val: record.customsStatus === 'cleared' ? '✓ CBP Cleared' : '⚠ CBP Inspection Hold', mono: false },
+    { icon: 'ti-credit-card',   label: 'Freight Hold',        val: record.freightHold === 'released' ? '✓ Freight Released' : '⚠ Financial Hold', mono: false },
+    { icon: 'ti-calendar',      label: 'Last Free Day (LFD)', val: fmt(record.deadline),                 mono: false, missing: !record.deadline },
+    { icon: 'ti-clock',         label: 'Received At',         val: `${fmt(record.ts)} · ${fmtTime(record.ts)} UTC`, mono: false },
   ]
 
   const steps = [
@@ -135,6 +169,24 @@ export function RecordDetail({ record, onClose, onResolve, onDismiss }) {
           )}
         </div>
 
+        {/* 1-Click Carrier Dispute Generator (Cherry-on-top feature) */}
+        <button
+          onClick={() => setShowDisputeModal(true)}
+          style={{
+            padding: '10px 14px', borderRadius: 'var(--radius-md)',
+            background: 'rgba(0, 245, 255, 0.08)', border: '1px solid rgba(0, 245, 255, 0.3)',
+            color: 'var(--primary)', fontSize: 11, fontWeight: 700,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+            cursor: 'pointer', letterSpacing: '0.04em', textTransform: 'uppercase',
+            transition: 'all 0.15s'
+          }}
+          onMouseEnter={e => e.currentTarget.style.background = 'rgba(0, 245, 255, 0.16)'}
+          onMouseLeave={e => e.currentTarget.style.background = 'rgba(0, 245, 255, 0.08)'}
+        >
+          <i className="ti ti-scale" style={{ fontSize: 15 }} />
+          Generate FMC Carrier Dispute Letter →
+        </button>
+
         {/* Fields */}
         <div style={{ background: 'var(--surface-container)', border: '1px solid var(--outline-dim)', borderRadius: 'var(--radius-md)', overflow: 'hidden' }}>
           {fields.map((f, i) => (
@@ -198,6 +250,69 @@ export function RecordDetail({ record, onClose, onResolve, onDismiss }) {
           </div>
         )}
       </div>
+
+      {/* FMC Dispute Letter Modal */}
+      {showDisputeModal && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 1000,
+          background: 'rgba(0, 0, 0, 0.75)', backdropFilter: 'blur(8px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20
+        }}>
+          <div style={{
+            maxWidth: 580, width: '100%', background: 'var(--surface-container-low)',
+            border: '1px solid var(--outline-variant)', borderRadius: 'var(--radius-lg)',
+            padding: 24, boxShadow: '0 20px 50px rgba(0, 0, 0, 0.6)',
+            display: 'flex', flexDirection: 'column', gap: 16
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <i className="ti ti-scale" style={{ fontSize: 20, color: 'var(--primary)' }} />
+                <h3 style={{ fontSize: 15, fontWeight: 700, color: 'var(--on-surface)', margin: 0 }}>
+                  FMC OSRA 2022 Carrier Dispute Letter
+                </h3>
+              </div>
+              <button onClick={() => setShowDisputeModal(false)} style={{ background: 'none', border: 'none', color: 'var(--on-surface-muted)', cursor: 'pointer' }}>
+                <i className="ti ti-x" style={{ fontSize: 18 }} />
+              </button>
+            </div>
+
+            <textarea
+              readOnly
+              value={disputeText}
+              style={{
+                width: '100%', height: 260, padding: 12,
+                background: 'rgba(0, 0, 0, 0.4)', color: 'var(--on-surface)',
+                fontFamily: 'var(--font-mono)', fontSize: 11, lineHeight: 1.5,
+                border: '1px solid var(--outline-dim)', borderRadius: 'var(--radius-md)',
+                resize: 'none'
+              }}
+            />
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
+              <button
+                onClick={() => setShowDisputeModal(false)}
+                style={{
+                  padding: '8px 16px', borderRadius: 'var(--radius-md)',
+                  background: 'transparent', color: 'var(--on-surface-muted)',
+                  border: '1px solid var(--outline-dim)', cursor: 'pointer', fontSize: 12
+                }}
+              >Close</button>
+              <button
+                onClick={copyDispute}
+                style={{
+                  padding: '8px 20px', borderRadius: 'var(--radius-md)',
+                  background: 'var(--primary)', color: 'var(--on-primary)',
+                  border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 700,
+                  display: 'flex', alignItems: 'center', gap: 6
+                }}
+              >
+                <i className={`ti ti-${disputeCopied ? 'check' : 'copy'}`} />
+                {disputeCopied ? 'Copied to Clipboard!' : 'Copy Dispute Letter'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
