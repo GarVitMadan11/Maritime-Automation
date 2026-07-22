@@ -1,17 +1,22 @@
 /* ─────────────────────────────────────────────
    DESIGN TOKENS — Cyber-Maritime Intelligence System
-   Elevation tokens, typography, semantic status colors
+   Glassmorphic depth, typography, WCAG AA contrast, status colors
    ───────────────────────────────────────────── */
 :root {
-  /* Surfaces & Elevation Depth */
+  /* Surfaces & Glassmorphic Elevation Depth */
   --surface-lowest:           #060a0a;
-  --surface:                  #0d1515;
-  --surface-dim:              #0a1010;
-  --surface-container-lowest: #081010;
-  --surface-container-low:    #151d1d;
-  --surface-container:        #192121;
-  --surface-container-high:   #232b2c;
-  --surface-container-highest:#2e3637;
+  --surface:                  #0c1414;
+  --surface-dim:              #091010;
+  --surface-container-lowest: #0b1313;
+  --surface-container-low:    #121b1c;
+  --surface-container:        #182324;
+  --surface-container-high:   #212e30;
+  --surface-container-highest:#2a3a3c;
+
+  /* Glassmorphism Accents */
+  --glass-bg:        rgba(12, 20, 20, 0.75);
+  --glass-border:    rgba(0, 245, 255, 0.14);
+  --glass-glow:      0 8px 32px 0 rgba(0, 245, 255, 0.08);
 
   /* Primary — Electric Cyber Teal */
   --primary:         #00f5ff;
@@ -19,17 +24,17 @@
   --on-primary:      #003739;
   --primary-glow:    rgba(0, 245, 255, 0.15);
   --primary-glow-md: rgba(0, 245, 255, 0.28);
-  --primary-glow-lg: rgba(0, 245, 255, 0.40);
+  --primary-glow-lg: rgba(0, 245, 255, 0.45);
 
-  /* Typography Colors */
-  --on-surface:         #dce4e4;
-  --on-surface-variant: #b9caca;
-  --on-surface-muted:   #6b7f80;
+  /* High-Contrast WCAG AA Typography Colors */
+  --on-surface:         #F1F5F9;
+  --on-surface-variant: #CBD5E1;
+  --on-surface-muted:   #94A3B8;
 
   /* Borders & Dividers */
-  --outline:         #849495;
-  --outline-variant: #3a494a;
-  --outline-dim:     #1e2a2b;
+  --outline:         #94A3B8;
+  --outline-variant: #334155;
+  --outline-dim:     #1E293B;
 
   /* Semantic Status Color Tokens */
   --color-success:         #4ade80;
@@ -135,6 +140,29 @@ button {
   cursor: pointer;
   border: none;
   outline: none;
+  transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+button:active {
+  transform: scale(0.97);
+}
+
+/* ── Glassmorphism Card Utility Class ── */
+.glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-glow);
+  border-radius: var(--radius-lg);
+}
+
+.hover-lift {
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.25s ease;
+}
+.hover-lift:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 16px 36px rgba(0, 245, 255, 0.12);
+  border-color: rgba(0, 245, 255, 0.35) !important;
 }
 
 /* ── Animations ── */

@@ -30,6 +30,7 @@ function StatusPill({ status, daysLeft }) {
       <span style={{
         width: 6, height: 6, borderRadius: '50%', flexShrink: 0,
         background: isCritical ? 'var(--color-error)' : m.dot,
+        boxShadow: isCritical ? '0 0 8px var(--color-error)' : `0 0 6px ${m.dot}`,
         animation: status === 'clean' ? 'none' : 'dot-blink 1.8s ease infinite',
       }} />
       <span style={{ fontSize: 11, color: isCritical ? 'var(--color-error)' : m.text, fontWeight: 600 }}>
@@ -98,9 +99,17 @@ function useIsMobile(breakpoint = 768) {
 
 export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, search, onSearchChange, isReplaying }) {
   const isMobile = useIsMobile(768)
+  const [hoveredRowId, setHoveredRowId] = useState(null)
+
+  const counts = {
+    all: records.length,
+    clean: records.filter(r => r.status === 'clean').length,
+    urgent: records.filter(r => ['urgent', 'critical'].includes(r.status)).length,
+    exception: records.filter(r => r.status === 'exception').length,
+  }
 
   const filtered = records.filter(r => {
-    const matchFilter = filter === 'all' || r.status === filter
+    const matchFilter = filter === 'all' || r.status === filter || (filter === 'urgent' && ['urgent', 'critical'].includes(r.status))
     const term = search.toLowerCase()
     const matchSearch = !term ||
       (r.vessel ?? '').toLowerCase().includes(term) ||
@@ -113,7 +122,7 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
     return matchFilter && matchSearch
   })
 
-  const COL = '85px 160px 1fr 140px 130px 70px'
+  const COL = '85px 160px 1fr 140px 130px 110px'
 
   return (
     <div style={{
@@ -122,12 +131,12 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
       border: '1px solid var(--outline-variant)',
       borderRadius: 'var(--radius-lg)', overflow: 'hidden',
     }}>
-      {/* ── Filter Header ── */}
+      {/* ── Filter & Search Header ── */}
       <div style={{
         padding: '12px 16px', borderBottom: '1px solid var(--outline-dim)',
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap',
       }}>
-        <div style={{ display: 'flex', gap: 10, flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 10, flex: 1, minWidth: 0, flexWrap: 'wrap', alignItems: 'center' }}>
           {/* Search Bar */}
           <div style={{ position: 'relative', flex: 1, minWidth: 180 }}>
             <i className="ti ti-search" style={{
@@ -143,18 +152,29 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
             />
           </div>
 
-          {/* Status Filter */}
-          <select
-            value={filter}
-            onChange={e => onFilterChange(e.target.value)}
-            style={{ height: 32, fontSize: 12, minWidth: 130 }}
-          >
-            <option value="all">All Records ({records.length})</option>
-            <option value="clean">Auto-Approved</option>
-            <option value="urgent">Urgent (&lt;4d)</option>
-            <option value="critical">At Risk (&lt;2d)</option>
-            <option value="exception">Exceptions</option>
-          </select>
+          {/* Segmented Filter Pills */}
+          <div style={{ display: 'flex', gap: 4, background: 'var(--surface-container)', padding: 3, borderRadius: 'var(--radius-md)', border: '1px solid var(--outline-dim)' }}>
+            {[
+              { id: 'all', label: `All (${counts.all})` },
+              { id: 'clean', label: `Clean (${counts.clean})` },
+              { id: 'urgent', label: `Urgent (${counts.urgent})` },
+              { id: 'exception', label: `Exceptions (${counts.exception})` },
+            ].map(tab => (
+              <button
+                key={tab.id}
+                onClick={() => onFilterChange(tab.id)}
+                style={{
+                  padding: '4px 10px', fontSize: 11, fontWeight: 600,
+                  borderRadius: 'var(--radius-sm)',
+                  background: filter === tab.id ? 'var(--primary)' : 'transparent',
+                  color: filter === tab.id ? 'var(--on-primary)' : 'var(--on-surface-muted)',
+                  border: 'none', cursor: 'pointer', transition: 'all 0.15s ease'
+                }}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Live indicator */}
@@ -182,7 +202,7 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
           padding: '10px 20px', background: 'var(--surface-container)',
           borderBottom: '1px solid var(--outline-dim)',
         }}>
-          {['Time', 'Container / B/L', 'Vessel & Terminal', 'Customs & Holds', 'Status & LFD', 'Accuracy'].map(h => (
+          {['Time', 'Container / B/L', 'Vessel & Terminal', 'Customs & Holds', 'Status & LFD', 'Action / Score'].map(h => (
             <span key={h} style={{
               fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
               color: 'var(--on-surface-muted)', textTransform: 'uppercase',
@@ -200,6 +220,7 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
         ) : (
           filtered.map(r => {
             const isSelected = selected?.id === r.id
+            const isHovered = hoveredRowId === r.id
             const acc = r.accuracy ?? 100
             const accColor = r.status === 'exception' ? 'var(--color-exception)' : 'var(--color-success)'
 
@@ -207,6 +228,8 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
               <div
                 key={r.id}
                 onClick={() => onSelect(isSelected ? null : r)}
+                onMouseEnter={() => setHoveredRowId(r.id)}
+                onMouseLeave={() => setHoveredRowId(null)}
                 style={{
                   display: isMobile ? 'flex' : 'grid',
                   gridTemplateColumns: isMobile ? 'none' : COL,
@@ -214,14 +237,12 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
                   gap: 12,
                   padding: '12px 20px',
                   alignItems: 'center',
-                  background: isSelected ? 'var(--surface-container-high)' : 'transparent',
+                  background: isSelected ? 'var(--surface-container-high)' : isHovered ? 'var(--surface-container)' : 'transparent',
                   borderBottom: '1px solid var(--outline-dim)',
                   borderLeft: isSelected ? '3px solid var(--primary)' : '3px solid transparent',
                   cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
-                onMouseEnter={e => { if (!isSelected) e.currentTarget.style.background = 'var(--surface-container)' }}
-                onMouseLeave={e => { if (!isSelected) e.currentTarget.style.background = 'transparent' }}
               >
                 {/* Timestamp */}
                 <span style={{ fontSize: 11, color: 'var(--on-surface-muted)', fontFamily: 'var(--font-mono)' }}>
@@ -272,10 +293,25 @@ export function LiveFeed({ records, selected, onSelect, filter, onFilterChange, 
                   <LfdProgressBar daysLeft={r.daysLeft} />
                 </div>
 
-                {/* Accuracy */}
-                <span style={{ fontSize: 12, fontWeight: 700, color: accColor, fontFamily: 'var(--font-mono)' }}>
-                  {acc}%
-                </span>
+                {/* Inline Action on Hover / Accuracy */}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                  {isHovered ? (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); onSelect(r) }}
+                      style={{
+                        fontSize: 10, fontWeight: 700, padding: '4px 8px', borderRadius: 'var(--radius-sm)',
+                        background: 'var(--primary)', color: 'var(--on-primary)', border: 'none',
+                        letterSpacing: '0.04em', textTransform: 'uppercase'
+                      }}
+                    >
+                      Inspect →
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: 12, fontWeight: 700, color: accColor, fontFamily: 'var(--font-mono)' }}>
+                      {acc}%
+                    </span>
+                  )}
+                </div>
               </div>
             )
           })
