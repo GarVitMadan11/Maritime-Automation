@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { SEED_RECORDS } from './data/seed.js'
+import { SEED_RECORDS, cloneDemoRecords, cloneDemoEmails } from './data/seed.js'
 import { Dashboard }   from './pages/Dashboard.jsx'
 import { Logs }        from './pages/Logs.jsx'
 import { Health }      from './pages/Health.jsx'
@@ -144,6 +144,17 @@ export default function App() {
   const [page,       setPage]       = useState('dashboard')
   const [records,    setRecords]    = useState(SEED_RECORDS)
   const [clientName, setClientName] = useState('')
+  const [demoMode,   setDemoMode]   = useState(false)
+  const [pipelineEmails, setPipelineEmails] = useState([])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('mode') === 'demo') {
+      setRecords(cloneDemoRecords())
+      setPipelineEmails(cloneDemoEmails())
+      setDemoMode(true)
+    }
+  }, [])
 
   const stats = {
     total:      records.length,
@@ -159,6 +170,19 @@ export default function App() {
   const handleIngest  = (rec) => setRecords(prev => [rec, ...prev])
   const handleResolve = (id)  => setRecords(prev => prev.map(r => r.id === id ? { ...r, status: 'clean', accuracy: 100, failures: [] } : r))
   const handleDismiss = (id)  => setRecords(prev => prev.filter(r => r.id !== id))
+
+  const loadDemoMode = () => {
+    setRecords(cloneDemoRecords())
+    setPipelineEmails(cloneDemoEmails())
+    setDemoMode(true)
+  }
+
+  const resetTestMode = () => {
+    setRecords(SEED_RECORDS)
+    setPipelineEmails([])
+    setClientName('')
+    setDemoMode(false)
+  }
 
   return (
     <div style={{
@@ -195,6 +219,24 @@ export default function App() {
 
         {/* Right — Prospect Badge (GAP 3) + Live pill */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <button
+            onClick={demoMode ? resetTestMode : loadDemoMode}
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.06em',
+              textTransform: 'uppercase',
+              borderRadius: 'var(--radius-full)',
+              padding: '4px 10px',
+              border: `1px solid ${demoMode ? 'var(--color-warning-border)' : 'var(--outline-variant)'}`,
+              background: demoMode ? 'var(--color-warning-bg)' : 'var(--surface-container)',
+              color: demoMode ? 'var(--color-warning)' : 'var(--on-surface-variant)',
+              cursor: 'pointer',
+            }}
+            title={demoMode ? 'Switch back to empty test-safe mode' : 'Load demo fixtures'}
+          >
+            {demoMode ? 'Reset Test Mode' : 'Load Demo Data'}
+          </button>
           <ProspectBadge clientName={clientName} onChange={setClientName} />
           <span style={{
             fontSize: 9, fontWeight: 700, letterSpacing: '0.08em',
@@ -202,7 +244,7 @@ export default function App() {
             background: 'var(--color-success-bg)', color: 'var(--color-success)',
             border: '1px solid var(--color-success-border)',
             textTransform: 'uppercase',
-          }}>Live</span>
+          }}>{demoMode ? 'Demo' : 'Test'}</span>
         </div>
       </header>
 
@@ -216,6 +258,7 @@ export default function App() {
             onIngest={handleIngest}
             onResolve={handleResolve}
             onDismiss={handleDismiss}
+            pipelineEmails={pipelineEmails}
           />
         )}
         {page === 'logs'   && <Logs />}

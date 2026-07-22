@@ -8,7 +8,7 @@ import { RecordDetail }       from '../components/RecordDetail.jsx'
 import { DocumentDropZone }   from '../components/DocumentDropZone.jsx'
 
 
-export function Dashboard({ records, stats, clientName, onIngest, onResolve, onDismiss }) {
+export function Dashboard({ records, stats, clientName, onIngest, onResolve, onDismiss, pipelineEmails }) {
   const [selected, setSelected] = useState(null)
   const [filter,   setFilter]   = useState('all')
   const [search,   setSearch]   = useState('')
@@ -51,7 +51,7 @@ export function Dashboard({ records, stats, clientName, onIngest, onResolve, onD
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <DocumentDropZone onIngest={handleIngest} />
             <div style={{ height: 380, display: 'flex', flexDirection: 'column' }}>
-              <PipelineTerminal onIngest={handleIngest} />
+              <PipelineTerminal onIngest={handleIngest} demoEmails={pipelineEmails} />
             </div>
           </div>
         </div>
