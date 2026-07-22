@@ -328,7 +328,7 @@ export function DocumentDropZone({ onIngest }) {
       >
         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <i className="ti ti-upload" style={{ fontSize: 16, color: isLocked ? 'var(--on-surface-muted)' : '#00F5FF' }} aria-hidden="true" />
-          Document analyzer — drop a carrier arrival notice
+          Document Intake & Extraction Engine
           {/* Usage counter pill */}
           <span style={{
             fontSize: 10, padding: '2px 8px', borderRadius: 99, fontWeight: 600,
@@ -337,7 +337,7 @@ export function DocumentDropZone({ onIngest }) {
             color:      isLocked ? '#F87171'               : remaining <= 2 ? '#FBBF24'              : '#00F5FF',
             border: `0.5px solid ${isLocked ? 'rgba(248,113,113,0.3)' : remaining <= 2 ? 'rgba(251,191,36,0.3)' : 'rgba(0,245,255,0.2)'}`,
           }}>
-            {isLocked ? '🔒 Limit reached' : `${usageCount}/${DEMO_LIMIT} used`}
+            {isLocked ? '🔒 Limit reached' : `${usageCount}/${DEMO_LIMIT} processed`}
           </span>
           {phase === 'done' && result && !isLocked && (
             <span style={{
@@ -389,22 +389,22 @@ export function DocumentDropZone({ onIngest }) {
               </div>
               <div>
                 <p style={{ fontSize: 14, fontWeight: 600, color: '#F87171', margin: 0 }}>
-                  Demo limit reached
+                  Session Ingestion Quota Reached
                 </p>
                 <p style={{ fontSize: 12, color: 'var(--on-surface-muted)', margin: '6px 0 0', lineHeight: 1.6 }}>
-                  You've analyzed {DEMO_LIMIT} documents in this session.<br />
-                  Contact us to unlock full access.
+                  You have processed {DEMO_LIMIT} documents in this session.<br />
+                  Reset pipeline session or contact enterprise support.
                 </p>
               </div>
               <a
-                href="mailto:ops@pytan.io?subject=Demurrage Shield — Full Access Request"
+                href="mailto:ops@pytan.io?subject=Demurrage Shield — Enterprise Access Request"
                 style={{
                   fontSize: 12, fontWeight: 600, padding: '8px 20px',
                   background: 'var(--primary)', color: 'var(--on-primary)',
                   borderRadius: 8, textDecoration: 'none', letterSpacing: '0.02em',
                 }}
               >
-                Request Full Access →
+                Request Enterprise Access →
               </a>
             </div>
           )}
@@ -445,11 +445,11 @@ export function DocumentDropZone({ onIngest }) {
 
               <div>
                 <p style={{ fontSize: 14, fontWeight: 500, color: 'var(--on-surface)', margin: 0 }}>
-                  {dragging ? 'Release to analyze' : 'Drop a carrier document here'}
+                  {dragging ? 'Release file to analyze' : 'Drag & Drop Arrival Notice or Bill of Lading'}
                 </p>
                 <p style={{ fontSize: 12, color: 'var(--on-surface-muted)', margin: '5px 0 0' }}>
-                  .pdf · .txt · .eml · .log —&nbsp;
-                  <span style={{ color: '#00F5FF', textDecoration: 'underline' }}>click to browse</span>
+                  Supports PDF, EML, TXT, MSG files (ISO 6346 compliant) —&nbsp;
+                  <span style={{ color: '#00F5FF', textDecoration: 'underline' }}>browse file</span>
                 </p>
               </div>
 

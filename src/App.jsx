@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
-import { SEED_RECORDS, cloneDemoRecords, cloneDemoEmails } from './data/seed.js'
-import { Dashboard }   from './pages/Dashboard.jsx'
-import { Logs }        from './pages/Logs.jsx'
-import { Health }      from './pages/Health.jsx'
-import { DemoCta }     from './components/DemoCta.jsx'
+import { useEffect, useRef, useState, useCallback } from 'react'
+import { TEST_SAFE_FIXTURES, DEMO_FIXTURES, DEMO_EMAILS, getInitialRecords } from './data/fixtures.js'
+import { normalizeRecord, calculateDashboardStats } from './utils/schema.js'
+import { Dashboard }            from './pages/Dashboard.jsx'
+import { Logs }                 from './pages/Logs.jsx'
+import { Health }               from './pages/Health.jsx'
+import { DemoCta }              from './components/DemoCta.jsx'
+import { ModeControlToolbar }   from './components/ModeControlToolbar.jsx'
+import { useReplayFeed }        from './hooks/useReplayFeed.js'
 
 const NAV = [
   { id: 'dashboard', label: 'Dashboard',          icon: 'ti-layout-dashboard' },
@@ -11,9 +14,7 @@ const NAV = [
   { id: 'health',    label: 'System Diagnostics', icon: 'ti-activity-heartbeat' },
 ]
 
-// ── GAP 4: Urgency Ticker ───────────────────────────────────────────────────
-// Base: JOC/Drewry 2024 — ~$1.8B/year avoidable US importer demurrage
-// Prorated to MTD starting value, then increments every ~3s
+// ── Urgency Ticker ──────────────────────────────────────────────────────────
 function UrgencyTicker() {
   const now         = new Date()
   const dayOfMonth  = now.getDate()
@@ -21,14 +22,12 @@ function UrgencyTicker() {
   const mtdBase     = Math.round((1_800_000_000 / 12) * (dayOfMonth / daysInMonth))
 
   const [amount, setAmount] = useState(mtdBase)
-  const intervalRef = useRef(null)
 
   useEffect(() => {
-    intervalRef.current = setInterval(() => {
-      // Accrues $1,200–$3,800 every 3 seconds
+    const timer = setInterval(() => {
       setAmount(prev => prev + Math.floor(Math.random() * 2600 + 1200))
     }, 3000)
-    return () => clearInterval(intervalRef.current)
+    return () => clearInterval(timer)
   }, [])
 
   const formatted = new Intl.NumberFormat('en-US', {
@@ -55,7 +54,7 @@ function UrgencyTicker() {
   )
 }
 
-// ── GAP 3: Prospect Name Badge ──────────────────────────────────────────────
+// ── Prospect Name Badge ─────────────────────────────────────────────────────
 function ProspectBadge({ clientName, onChange }) {
   const [editing, setEditing] = useState(false)
   const inputRef = useRef(null)
@@ -103,8 +102,6 @@ function ProspectBadge({ clientName, onChange }) {
           cursor: 'pointer', textTransform: 'uppercase',
           transition: 'background 0.15s',
         }}
-        onMouseEnter={e => e.currentTarget.style.background = 'rgba(251,191,36,0.18)'}
-        onMouseLeave={e => e.currentTarget.style.background = 'rgba(251,191,36,0.10)'}
       >
         <span style={{
           width: 6, height: 6, borderRadius: '50%',
@@ -112,7 +109,7 @@ function ProspectBadge({ clientName, onChange }) {
           animation: 'dot-blink 2s ease infinite',
           display: 'inline-block',
         }} />
-        Demo Mode: {clientName}
+        Prospect: {clientName}
         <i className="ti ti-edit" style={{ fontSize: 10, opacity: 0.7 }} />
       </button>
     )
@@ -128,10 +125,7 @@ function ProspectBadge({ clientName, onChange }) {
         background: 'transparent', border: '1px dashed var(--outline-variant)',
         borderRadius: 'var(--radius-full)', padding: '3px 12px',
         cursor: 'pointer', letterSpacing: '0.02em',
-        transition: 'border-color 0.15s, color 0.15s',
       }}
-      onMouseEnter={e => { e.currentTarget.style.borderColor = 'var(--outline)'; e.currentTarget.style.color = 'var(--on-surface-variant)' }}
-      onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--outline-variant)'; e.currentTarget.style.color = 'var(--on-surface-muted)' }}
     >
       <i className="ti ti-user-plus" style={{ fontSize: 11 }} />
       Enter prospect name
@@ -141,47 +135,77 @@ function ProspectBadge({ clientName, onChange }) {
 
 // ── Root App ────────────────────────────────────────────────────────────────
 export default function App() {
-  const [page,       setPage]       = useState('dashboard')
-  const [records,    setRecords]    = useState(SEED_RECORDS)
-  const [clientName, setClientName] = useState('')
-  const [demoMode,   setDemoMode]   = useState(false)
+  const [page, setPage]               = useState('dashboard')
+  const [mode, setMode]               = useState('test') // 'test' | 'demo'
+  const [records, setRecords]         = useState([])
+  const [clientName, setClientName]   = useState('')
   const [pipelineEmails, setPipelineEmails] = useState([])
+  const [isReplaying, setIsReplaying] = useState(false)
 
+  // Initialize mode from URL params or default to test-safe mode
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    if (params.get('mode') === 'demo') {
-      setRecords(cloneDemoRecords())
-      setPipelineEmails(cloneDemoEmails())
-      setDemoMode(true)
+    const urlMode = params.get('mode') === 'demo' ? 'demo' : 'test'
+    setMode(urlMode)
+    setRecords(getInitialRecords(urlMode))
+    if (urlMode === 'demo') {
+      setPipelineEmails(DEMO_EMAILS)
     }
   }, [])
 
-  const stats = {
-    total:      records.length,
-    clean:      records.filter(r => r.status === 'clean').length,
-    exceptions: records.filter(r => r.status === 'exception').length,
-    critical:   records.filter(r => r.status === 'critical').length,
-    avgDays:    Math.round(
-      records.filter(r => r.daysLeft !== null).reduce((s, r) => s + r.daysLeft, 0) /
-      (records.filter(r => r.daysLeft !== null).length || 1)
-    ),
+  // Auto-replay feed hook
+  const { currentStream } = useReplayFeed(isReplaying)
+
+  // When auto-replay streams a record, add it to state
+  useEffect(() => {
+    if (isReplaying && currentStream) {
+      const normalized = normalizeRecord(currentStream)
+      setRecords(prev => [normalized, ...prev])
+    }
+  }, [isReplaying, currentStream])
+
+  // Derive dashboard statistics dynamically
+  const stats = calculateDashboardStats(records)
+
+  const handleIngest = useCallback((rawRec) => {
+    const normalized = normalizeRecord(rawRec)
+    setRecords(prev => [normalized, ...prev.filter(r => r.id !== normalized.id)])
+  }, [])
+
+  const handleResolve = useCallback((id) => {
+    setRecords(prev => prev.map(r => {
+      if (r.id === id) {
+        return normalizeRecord({
+          ...r,
+          status: 'clean',
+          accuracy: 100,
+          failures: [],
+        })
+      }
+      return r
+    }))
+  }, [])
+
+  const handleDismiss = useCallback((id) => {
+    setRecords(prev => prev.filter(r => r.id !== id))
+  }, [])
+
+  const handleSwitchMode = (newMode) => {
+    setMode(newMode)
+    setRecords(getInitialRecords(newMode))
+    setPipelineEmails(newMode === 'demo' ? DEMO_EMAILS : [])
+    
+    // Update URL query without page reload
+    const url = new URL(window.location.href)
+    url.searchParams.set('mode', newMode)
+    window.history.replaceState({}, '', url)
   }
 
-  const handleIngest  = (rec) => setRecords(prev => [rec, ...prev])
-  const handleResolve = (id)  => setRecords(prev => prev.map(r => r.id === id ? { ...r, status: 'clean', accuracy: 100, failures: [] } : r))
-  const handleDismiss = (id)  => setRecords(prev => prev.filter(r => r.id !== id))
-
-  const loadDemoMode = () => {
-    setRecords(cloneDemoRecords())
-    setPipelineEmails(cloneDemoEmails())
-    setDemoMode(true)
-  }
-
-  const resetTestMode = () => {
-    setRecords(SEED_RECORDS)
-    setPipelineEmails([])
-    setClientName('')
-    setDemoMode(false)
+  const handleResetSession = () => {
+    localStorage.removeItem('ddz_usage_count')
+    setRecords(getInitialRecords(mode))
+    setPipelineEmails(mode === 'demo' ? DEMO_EMAILS : [])
+    setIsReplaying(false)
   }
 
   return (
@@ -191,7 +215,17 @@ export default function App() {
       background: 'var(--surface)',
       fontFamily: 'var(--font-sans)',
     }}>
-      {/* ── Top bar ── */}
+      {/* ── Mode Control Toolbar ── */}
+      <ModeControlToolbar
+        mode={mode}
+        onSwitchMode={handleSwitchMode}
+        onResetSession={handleResetSession}
+        isReplaying={isReplaying}
+        onToggleReplay={() => setIsReplaying(!isReplaying)}
+        recordCount={records.length}
+      />
+
+      {/* ── Top Header ── */}
       <header style={{
         flexShrink: 0,
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
@@ -212,43 +246,18 @@ export default function App() {
           </span>
         </div>
 
-        {/* Centre — Urgency Ticker (GAP 4) */}
+        {/* Urgency Ticker */}
         <div style={{ flex: 1, display: 'flex', justifyContent: 'center', minWidth: 0, overflow: 'hidden' }}>
           <UrgencyTicker />
         </div>
 
-        {/* Right — Prospect Badge (GAP 3) + Live pill */}
+        {/* Right — Prospect Badge */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          <button
-            onClick={demoMode ? resetTestMode : loadDemoMode}
-            style={{
-              fontSize: 10,
-              fontWeight: 700,
-              letterSpacing: '0.06em',
-              textTransform: 'uppercase',
-              borderRadius: 'var(--radius-full)',
-              padding: '4px 10px',
-              border: `1px solid ${demoMode ? 'var(--color-warning-border)' : 'var(--outline-variant)'}`,
-              background: demoMode ? 'var(--color-warning-bg)' : 'var(--surface-container)',
-              color: demoMode ? 'var(--color-warning)' : 'var(--on-surface-variant)',
-              cursor: 'pointer',
-            }}
-            title={demoMode ? 'Switch back to empty test-safe mode' : 'Load demo fixtures'}
-          >
-            {demoMode ? 'Reset Test Mode' : 'Load Demo Data'}
-          </button>
           <ProspectBadge clientName={clientName} onChange={setClientName} />
-          <span style={{
-            fontSize: 9, fontWeight: 700, letterSpacing: '0.08em',
-            padding: '3px 8px', borderRadius: 'var(--radius-full)',
-            background: 'var(--color-success-bg)', color: 'var(--color-success)',
-            border: '1px solid var(--color-success-border)',
-            textTransform: 'uppercase',
-          }}>{demoMode ? 'Demo' : 'Test'}</span>
         </div>
       </header>
 
-      {/* ── Page content ── */}
+      {/* ── Main Content ── */}
       <main style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
         {page === 'dashboard' && (
           <Dashboard
@@ -259,15 +268,16 @@ export default function App() {
             onResolve={handleResolve}
             onDismiss={handleDismiss}
             pipelineEmails={pipelineEmails}
+            mode={mode}
           />
         )}
-        {page === 'logs'   && <Logs />}
-        {page === 'health' && <Health />}
+        {page === 'logs'   && <Logs records={records} />}
+        {page === 'health' && <Health records={records} mode={mode} />}
       </main>
 
-      {/* ── Bottom navigation ── */}
+      {/* ── Bottom Navigation ── */}
       <nav style={{
-        height: 64, flexShrink: 0,
+        height: 60, flexShrink: 0,
         display: 'flex', alignItems: 'stretch',
         background: 'var(--surface-container-low)',
         borderTop: '1px solid var(--outline-dim)',
@@ -306,7 +316,7 @@ export default function App() {
         })}
       </nav>
 
-      {/* ── Sticky CTA (GAP 6) — mounts over all pages ── */}
+      {/* Sales CTA Modal */}
       <DemoCta />
     </div>
   )
