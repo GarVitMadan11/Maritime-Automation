@@ -354,7 +354,13 @@ export default function App() {
             mode={mode}
           />
         )}
-        {page === 'logs'   && <Logs records={records} />}
+        {page === 'logs'   && (
+          <Logs
+            records={records}
+            onLoadDemo={() => handleSwitchMode('demo')}
+            onSimulateIngest={() => handleTestScenario('clean')}
+          />
+        )}
         {page === 'health' && <Health records={records} mode={mode} />}
       </main>
 
