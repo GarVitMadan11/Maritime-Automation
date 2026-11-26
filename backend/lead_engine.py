@@ -18,10 +18,14 @@ import math
 import os
 import re
 from datetime import date
-from typing import Any
+from pathlib import Path
+from typing import Any, AsyncIterator
 from urllib.parse import quote
 
 import httpx
+from dotenv import load_dotenv
+
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 ENTERPRISE_BLACKLIST = {
     "dhl", "kuehne", "nagel", "dsv", "expeditors", "c.h. robinson", "ch robinson",
@@ -459,6 +463,180 @@ async def enrich_lead_contact(lead: dict[str, Any]) -> dict[str, Any]:
         "whatsapp_link": wa_link,
         "email": email,
         "message": "Public website & contact details updated." if (website or phone or email) else "No public contact details found on company site.",
+    }
+
+
+async def stream_daily_maritime_leads(
+    regions: list[str] | None = None,
+    count: int = 15,
+    exclude_urls: set[str] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """
+    Async generator yielding real-time progress events as each port is scanned
+    and each prospect is extracted (for SSE live progress bar: x/15 extracted).
+    """
+    load_dotenv(ENV_PATH, override=True)
+    api_key = os.environ.get("SERPER_API_KEY", "").strip()
+    today_str = date.today().isoformat()
+    norm_regions = [r.strip() for r in (regions or []) if r.strip()]
+    seen_urls = set(exclude_urls or set())
+    extracted = 0
+    existing_names: set[str] = set()
+
+    if api_key:
+        selected_queries = [
+            q for q in LIVE_PORT_QUERIES
+            if not norm_regions or "All" in norm_regions or q[0] in norm_regions
+        ] or LIVE_PORT_QUERIES
+        day_rot = (date.today().toordinal() + len(seen_urls)) % len(selected_queries)
+        rotated_queries = selected_queries[day_rot:] + selected_queries[:day_rot]
+        page_num = 1 + (len(seen_urls) // max(15, len(selected_queries) * 2)) % 5
+
+        unique_regions = sorted({q[0] for q in rotated_queries})
+        per_region_cap = max(2, math.ceil(count / max(1, len(unique_regions))))
+        region_counts: dict[str, int] = {}
+
+        async with httpx.AsyncClient(timeout=14.0) as client:
+            for region, country, port_hub, query in rotated_queries:
+                if extracted >= count:
+                    break
+                if region_counts.get(region, 0) >= per_region_cap:
+                    continue
+                yield {
+                    "type": "scanning",
+                    "region": region,
+                    "port_hub": port_hub,
+                    "extracted": extracted,
+                    "target": count,
+                    "message": f"Scanning {port_hub} ({region})...",
+                }
+                try:
+                    resp = await client.post(
+                        "https://google.serper.dev/search",
+                        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                        json={"q": query, "num": 10, "page": page_num},
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    for item in resp.json().get("organic", []):
+                        if region_counts.get(region, 0) >= per_region_cap or extracted >= count:
+                            break
+                        link = (item.get("link") or "").split("?")[0].rstrip("/")
+                        title = item.get("title") or ""
+                        snippet = item.get("snippet") or ""
+                        if "linkedin.com/in/" not in link or link in seen_urls:
+                            continue
+                        if _is_enterprise_giant(f"{title} {snippet}"):
+                            continue
+                        dm_name, dm_role, company = _parse_linkedin_result(title, snippet, port_hub)
+                        if not _is_decision_maker(dm_role, snippet):
+                            continue
+                        seen_urls.add(link)
+                        existing_names.add(company.lower())
+                        has_real_co = not company.endswith("Freight & Logistics Team")
+                        icp_score = _score_icp(f"{dm_role} {company} {snippet}", region, has_real_co)
+                        li_dm, wa_msg, demo_url = _compose_outreach(dm_name, dm_role, company, port_hub, region)
+                        lead_id = "LD-" + hashlib.md5(link.encode()).hexdigest()[:10].upper()
+                        lead = {
+                            "id": lead_id,
+                            "batch_date": today_str,
+                            "company_name": company,
+                            "region": region,
+                            "country": country,
+                            "port_hub": port_hub,
+                            "category": "Verified Mid-Market Maritime Operator",
+                            "headcount_est": "15-150 est. (Non-Enterprise)",
+                            "monthly_teu_est": "150-800 TEU/mo est.",
+                            "icp_score": icp_score,
+                            "icp_reasons": [
+                                f"Decision-maker verified via Google Index (p.{page_num})",
+                                f"Active operator around {port_hub}",
+                                "Passed Tier-1 giant exclusion filter",
+                            ],
+                            "decision_maker_name": dm_name,
+                            "decision_maker_role": dm_role,
+                            "linkedin_url": link,
+                            "whatsapp_number": "",
+                            "whatsapp_link": f"https://wa.me/?text={quote(wa_msg)}",
+                            "email": "",
+                            "website": "",
+                            "outreach_linkedin_dm": li_dm,
+                            "outreach_whatsapp_msg": wa_msg,
+                            "demo_url": demo_url,
+                            "status": "new",
+                            "source_mode": "live_serper_google_index",
+                        }
+                        extracted += 1
+                        region_counts[region] = region_counts.get(region, 0) + 1
+                        yield {
+                            "type": "lead",
+                            "lead": lead,
+                            "extracted": extracted,
+                            "target": count,
+                            "message": f"Extracted {extracted}/{count}: {dm_name} ({company})",
+                        }
+                except Exception:
+                    continue
+
+    # Fill any remainder from curated port registry if needed
+    if extracted < count:
+        pool = [
+            p for p in MARITIME_PROSPECT_POOL
+            if not norm_regions or "All" in norm_regions or p["region"] in norm_regions
+        ] or MARITIME_PROSPECT_POOL
+        day_offset = date.today().toordinal() % len(pool)
+        for item in pool[day_offset:] + pool[:day_offset]:
+            if extracted >= count:
+                break
+            if item["company_name"].lower() in existing_names:
+                continue
+            li_dm, wa_msg, demo_url = _compose_outreach(
+                item["decision_maker_name"], item["decision_maker_role"], item["company_name"], item["port_hub"], item["region"]
+            )
+            li_url = "https://www.linkedin.com/search/results/people/?keywords=" + quote(
+                f"{item['decision_maker_role']} {item['port_hub'].split('(')[0].strip()} freight"
+            )
+            lead_id = "LD-" + hashlib.md5(f"{today_str}:{item['company_name']}".encode()).hexdigest()[:10].upper()
+            lead = {
+                "id": lead_id,
+                "batch_date": today_str,
+                "company_name": item["company_name"],
+                "region": item["region"],
+                "country": item["country"],
+                "port_hub": item["port_hub"],
+                "category": item["category"],
+                "headcount_est": item["headcount_est"],
+                "monthly_teu_est": item["monthly_teu_est"],
+                "icp_score": _score_icp(f"{item['company_name']} {item['category']}", item["region"], True),
+                "icp_reasons": item["icp_reasons"],
+                "decision_maker_name": item["decision_maker_name"],
+                "decision_maker_role": item["decision_maker_role"],
+                "linkedin_url": li_url,
+                "whatsapp_number": "",
+                "whatsapp_link": f"https://wa.me/?text={quote(wa_msg)}",
+                "email": "",
+                "website": item.get("website", ""),
+                "outreach_linkedin_dm": li_dm,
+                "outreach_whatsapp_msg": wa_msg,
+                "demo_url": demo_url,
+                "status": "new",
+                "source_mode": "curated_port_registry",
+            }
+            extracted += 1
+            existing_names.add(item["company_name"].lower())
+            yield {
+                "type": "lead",
+                "lead": lead,
+                "extracted": extracted,
+                "target": count,
+                "message": f"Extracted {extracted}/{count}: {item['company_name']}",
+            }
+
+    yield {
+        "type": "done",
+        "extracted": extracted,
+        "target": count,
+        "message": f"Completed: {extracted}/{count} fresh maritime prospects ready.",
     }
 
 

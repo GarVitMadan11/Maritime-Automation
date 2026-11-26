@@ -4,12 +4,50 @@ import { api } from '../api/client.js'
 const REGIONS = ['All', 'US', 'UK', 'Europe', 'Australia', 'Gulf', 'South America', 'India']
 const STATUS_OPTIONS = ['new', 'contacted', 'replied', 'audit_booked', 'archived']
 
-export function LeadCommandCenter({ leads, generating, serperLive, onGenerateDaily, onUpdateStatus, onRefresh }) {
+export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh }) {
   const [selectedRegion, setSelectedRegion] = useState('All')
   const [showArchived, setShowArchived] = useState(false)
   const [copiedId, setCopiedId] = useState(null)
   const [enrichingId, setEnrichingId] = useState(null)
   const [enrichNotice, setEnrichNotice] = useState({})
+  const [streamState, setStreamState] = useState({ running: false, extracted: 0, target: 15, message: '' })
+
+  const handleStartStream = () => {
+    if (streamState.running) return
+    setStreamState({ running: true, extracted: 0, target: 15, message: `Starting live scan (${selectedRegion})...` })
+    const url = `/api/leads/generate-stream?regions=${encodeURIComponent(selectedRegion)}&count=15`
+    const es = new EventSource(url)
+
+    es.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data)
+        setStreamState({
+          running: data.type !== 'done',
+          extracted: data.extracted ?? 0,
+          target: data.target ?? 15,
+          message: data.message || '',
+        })
+        if (data.type === 'lead' || data.type === 'done') {
+          if (onRefresh) onRefresh()
+        }
+        if (data.type === 'done') {
+          es.close()
+        }
+      } catch {
+        // Ignore malformed event
+      }
+    }
+
+    es.onerror = () => {
+      es.close()
+      setStreamState((prev) => ({
+        ...prev,
+        running: false,
+        message: prev.extracted > 0 ? `Stopped after ${prev.extracted}/${prev.target} leads.` : 'Connection interrupted — please retry.',
+      }))
+      if (onRefresh) onRefresh()
+    }
+  }
 
   const visibleLeads = leads.filter((l) => {
     if (!showArchived && l.status === 'archived') return false
@@ -70,15 +108,47 @@ export function LeadCommandCenter({ leads, generating, serperLive, onGenerateDai
             <button
               type="button"
               className="btn-primary"
-              disabled={generating}
-              onClick={() => onGenerateDaily([selectedRegion], 15)}
+              disabled={streamState.running}
+              onClick={handleStartStream}
             >
               <i className="ti ti-radar-2" aria-hidden="true" />
-              {generating ? 'Finding 15 Fresh Prospects...' : `Generate 15 Fresh Prospects (${selectedRegion})`}
+              {streamState.running
+                ? `Extracting ${streamState.extracted} / ${streamState.target} Leads...`
+                : `Generate 15 Fresh Prospects (${selectedRegion})`}
             </button>
           </div>
         </div>
       </section>
+
+      {/* Live Extraction Progress Banner (x / 15 leads) */}
+      {(streamState.running || streamState.message) && (
+        <section
+          className="panel"
+          aria-live="polite"
+          style={{
+            padding: '12px 18px',
+            borderColor: streamState.running ? 'var(--brass)' : 'var(--border-strong)',
+            background: streamState.running ? 'rgba(222,163,92,0.08)' : 'var(--bg-card)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: streamState.running ? 'var(--brass-bright)' : 'var(--status-ok)' }}>
+              {streamState.running ? 'LIVE SCAN RUNNING' : 'EXTRACTION COMPLETE'} — {streamState.message}
+            </div>
+            <div className="mono" style={{ fontSize: 14, fontWeight: 600, color: 'var(--ink-primary)' }}>
+              {streamState.extracted} / {streamState.target} leads
+            </div>
+          </div>
+          <progress
+            value={streamState.extracted}
+            max={streamState.target}
+            style={{ width: '100%', height: 7, borderRadius: 999 }}
+          />
+        </section>
+      )}
 
       {/* Region Filter Rail */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

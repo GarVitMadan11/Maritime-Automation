@@ -17,7 +17,7 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -46,7 +46,7 @@ from backend.extractor import (
     validate_iso6346,
 )
 from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
-from backend.lead_engine import enrich_lead_contact, generate_daily_maritime_leads
+from backend.lead_engine import enrich_lead_contact, generate_daily_maritime_leads, stream_daily_maritime_leads
 from backend.maritime_routing import build_routes_geojson
 from backend.tariffs import calculate_regional_tariff
 from backend.tracking_connector import fetch_live_container_status, get_tracking_provider_status
@@ -351,6 +351,7 @@ def _compute_analytics(shipments: list[dict[str, Any]]) -> dict[str, Any]:
 
 @app.get("/api/health")
 def health(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    load_dotenv(ROOT_DIR / ".env", override=True)
     real_pdfs = sorted([p.name for p in REAL_PDF_DIR.glob("*.pdf")]) if REAL_PDF_DIR.exists() else []
     with get_conn() as conn:
         s_count = conn.execute("SELECT COUNT(*) FROM shipments WHERE workspace_id = ?", (workspace_id,)).fetchone()[0]
@@ -749,6 +750,70 @@ def export_leads_csv(workspace_id: str = Depends(get_workspace_id)) -> Response:
         content=buf.getvalue().encode("utf-8-sig"),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="pytan_maritime_leads.csv"'},
+    )
+
+
+@app.get("/api/leads/generate-stream")
+async def generate_leads_stream(
+    regions: str = "All",
+    count: int = 15,
+    workspace_id: str = Depends(get_workspace_id),
+) -> StreamingResponse:
+    """Server-Sent Events endpoint streaming live progress (x/15 extracted) + each lead as found."""
+    target = max(1, min(25, count))
+    region_list = [r.strip() for r in regions.split(",") if r.strip()] or ["All"]
+
+    with get_conn() as conn:
+        existing_urls = {
+            r[0] for r in conn.execute(
+                "SELECT linkedin_url FROM leads WHERE workspace_id = ?", (workspace_id,)
+            ).fetchall()
+            if r[0]
+        }
+
+    async def event_gen():
+        saved_count = 0
+        async for ev in stream_daily_maritime_leads(regions=region_list, count=target, exclude_urls=existing_urls):
+            if ev["type"] == "lead":
+                lead = ev["lead"]
+                now = utc_now()
+                lead_id = lead["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{lead['id']}"
+                lead["id"] = lead_id
+                with get_conn() as conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO leads (
+                            id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
+                            category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
+                            decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
+                            whatsapp_link, email, website, outreach_linkedin_dm, outreach_whatsapp_msg,
+                            demo_url, status, source_mode
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
+                            lead["country"], lead["port_hub"], lead["category"], lead["headcount_est"],
+                            lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
+                            lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
+                            lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
+                            lead.get("website", ""), lead["outreach_linkedin_dm"], lead["outreach_whatsapp_msg"],
+                            lead["demo_url"], lead.get("status", "new"), lead.get("source_mode", "curated_port_registry"),
+                        ),
+                    )
+                saved_count += 1
+            elif ev["type"] == "done" and saved_count > 0:
+                log_event(
+                    "LEADS_GENERATED",
+                    f"Streamed {saved_count} fresh maritime prospects across {', '.join(region_list)}",
+                    metadata={"count": saved_count, "regions": region_list},
+                    workspace_id=workspace_id,
+                )
+            yield f"data: {json.dumps(ev)}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
