@@ -1,22 +1,31 @@
 """
-pyTan Maritime Operations & Lead Intelligence — FastAPI Production Server
-Serves both REST APIs (/api/*) and the compiled Vite frontend (dist/) for single-container deployment.
+pyTan Maritime Operations & Lead Intelligence — FastAPI Production Server v2.1
+Multi-tenant workspace isolation, real PDF/EML/ZIP extraction, searoute ocean
+corridors, ReportLab dispute & audit dossiers, Excel/CSV exports, inbox auto-sync,
+and cookie-free daily maritime lead generation.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from backend.audit_report import (
+    render_batch_audit_pdf,
+    run_batch_audit_from_dir,
+    run_batch_audit_from_zip,
+)
 from backend.database import (
     DB_PATH,
     get_conn,
@@ -27,12 +36,16 @@ from backend.database import (
     row_to_shipment,
     utc_now,
 )
+from backend.dispute_pdf import render_dispute_dossier_pdf
+from backend.exporters import export_shipments_csv, export_shipments_xlsx
 from backend.extractor import (
     build_dispute_packet,
     build_whatsapp_chase_payload,
     extract_maritime_document,
 )
+from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
 from backend.lead_engine import generate_daily_maritime_leads
+from backend.maritime_routing import build_routes_geojson
 
 load_dotenv()
 
@@ -40,19 +53,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 REAL_PDF_DIR = ROOT_DIR / "tests" / "real_pdfs"
 DIST_DIR = ROOT_DIR / "dist"
 
-app = FastAPI(
-    title="pyTan Maritime Demurrage Shield & Lead Engine",
-    version="2.0.0",
-    description="Production maritime document extraction, dual-clock demurrage/detention intelligence, and cookie-free daily lead generation.",
-)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def get_workspace_id(x_workspace_id: str | None = Header(default="default")) -> str:
+    raw = (x_workspace_id or "default").strip().lower()
+    cleaned = re.sub(r"[^a-z0-9_\-]", "", raw)[:40]
+    return cleaned or "default"
 
 
 class LeadGenerateRequest(BaseModel):
@@ -64,9 +69,11 @@ class LeadStatusUpdate(BaseModel):
     status: str
 
 
-def _seed_initial_shipments_if_empty() -> None:
+def _seed_initial_shipments_if_empty(workspace_id: str = "default") -> None:
     with get_conn() as conn:
-        existing = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
+        existing = conn.execute(
+            "SELECT COUNT(*) FROM shipments WHERE workspace_id = ?", (workspace_id,)
+        ).fetchone()[0]
         if existing > 0:
             return
 
@@ -222,39 +229,40 @@ def _seed_initial_shipments_if_empty() -> None:
             conn.execute(
                 """
                 INSERT INTO shipments (
-                    id, created_at, vessel, voyage, container, equipment_type, seal_no,
+                    id, workspace_id, created_at, vessel, voyage, container, equipment_type, seal_no,
                     carrier, mbl, hbl, pol, pod, terminal, eta, deadline, deadline_source,
                     free_days, days_left, detention_days_left, daily_tariff_usd, accrued_exposure_usd,
                     customs_status, freight_hold, status, accuracy, failures_json, source_file, raw_excerpt
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    r["id"], now, r["vessel"], r["voyage"], r["container"], r["equipment_type"], r["seal_no"],
+                    r["id"], workspace_id, now, r["vessel"], r["voyage"], r["container"], r["equipment_type"], r["seal_no"],
                     r["carrier"], r["mbl"], r["hbl"], r["pol"], r["pod"], r["terminal"], r["eta"],
                     r["deadline"], r["deadline_source"], r["free_days"], r["days_left"], r["detention_days_left"],
                     r["daily_tariff_usd"], r["accrued_exposure_usd"], r["customs_status"], r["freight_hold"],
                     r["status"], r["accuracy"], json.dumps(r["failures"]), r["source_file"], "",
                 ),
             )
-    log_event("SYSTEM_INIT", "Seeded baseline multi-port container ledger", metadata={"count": len(seed_rows)})
+    log_event("SYSTEM_INIT", "Seeded baseline multi-port container ledger", metadata={"count": len(seed_rows)}, workspace_id=workspace_id)
 
 
-def _insert_shipment_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _insert_shipment_records(records: list[dict[str, Any]], workspace_id: str = "default") -> list[dict[str, Any]]:
     now = utc_now()
     saved: list[dict[str, Any]] = []
     with get_conn() as conn:
         for r in records:
+            rec_id = r["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{r['id']}"
             conn.execute(
                 """
                 INSERT OR REPLACE INTO shipments (
-                    id, created_at, vessel, voyage, container, equipment_type, seal_no,
+                    id, workspace_id, created_at, vessel, voyage, container, equipment_type, seal_no,
                     carrier, mbl, hbl, pol, pod, terminal, eta, deadline, deadline_source,
                     free_days, days_left, detention_days_left, daily_tariff_usd, accrued_exposure_usd,
                     customs_status, freight_hold, status, accuracy, failures_json, source_file, raw_excerpt
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    r["id"], now, r["vessel"], r.get("voyage"), r["container"], r.get("equipment_type", "40HC"),
+                    rec_id, workspace_id, now, r["vessel"], r.get("voyage"), r["container"], r.get("equipment_type", "40HC"),
                     r.get("seal_no"), r["carrier"], r.get("mbl"), r.get("hbl"), r.get("pol"), r["pod"],
                     r.get("terminal"), r.get("eta"), r.get("deadline"), r.get("deadline_source", "explicit"),
                     r.get("free_days", 5), r.get("days_left"), r.get("detention_days_left", 7),
@@ -265,43 +273,34 @@ def _insert_shipment_records(records: list[dict[str, Any]]) -> list[dict[str, An
                 ),
             )
             r_copy = dict(r)
+            r_copy["id"] = rec_id
+            r_copy["workspace_id"] = workspace_id
             r_copy["created_at"] = now
             saved.append(r_copy)
     return saved
 
 
-@app.on_event("startup")
-def startup() -> None:
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     init_db()
-    _seed_initial_shipments_if_empty()
+    _seed_initial_shipments_if_empty("default")
+    yield
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    real_pdfs = sorted([p.name for p in REAL_PDF_DIR.glob("*.pdf")]) if REAL_PDF_DIR.exists() else []
-    with get_conn() as conn:
-        s_count = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
-        l_count = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
-        e_count = conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
-    return {
-        "status": "operational",
-        "version": "2.0.0",
-        "database": str(DB_PATH.name),
-        "shipments_count": s_count,
-        "leads_count": l_count,
-        "audit_events_count": e_count,
-        "serper_live_enabled": bool(os.environ.get("SERPER_API_KEY")),
-        "linkedin_cookies_used": False,
-        "real_test_pdfs": real_pdfs,
-    }
+app = FastAPI(
+    title="pyTan Maritime Demurrage Shield & Lead Engine",
+    version="2.1.0",
+    description="Multi-tenant maritime document intelligence, dual-clock demurrage/detention engine, batch ZIP leakage audits, Excel/CSV exports, inbox auto-sync, and cookie-free daily lead generation.",
+    lifespan=lifespan,
+)
 
-
-@app.get("/api/shipments")
-def list_shipments() -> dict[str, Any]:
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM shipments ORDER BY created_at DESC").fetchall()
-    shipments = [row_to_shipment(r) for r in rows]
-    return {"shipments": shipments, "analytics": _compute_analytics(shipments)}
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _compute_analytics(shipments: list[dict[str, Any]]) -> dict[str, Any]:
@@ -336,43 +335,121 @@ def _compute_analytics(shipments: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+@app.get("/api/health")
+def health(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    real_pdfs = sorted([p.name for p in REAL_PDF_DIR.glob("*.pdf")]) if REAL_PDF_DIR.exists() else []
+    with get_conn() as conn:
+        s_count = conn.execute("SELECT COUNT(*) FROM shipments WHERE workspace_id = ?", (workspace_id,)).fetchone()[0]
+        l_count = conn.execute("SELECT COUNT(*) FROM leads WHERE workspace_id = ?", (workspace_id,)).fetchone()[0]
+        e_count = conn.execute("SELECT COUNT(*) FROM audit_events WHERE workspace_id = ?", (workspace_id,)).fetchone()[0]
+        workspaces = [r[0] for r in conn.execute("SELECT DISTINCT workspace_id FROM shipments ORDER BY workspace_id").fetchall()]
+    return {
+        "status": "operational",
+        "version": "2.1.0",
+        "workspace_id": workspace_id,
+        "workspaces": sorted(set(["default", *workspaces])),
+        "database": str(DB_PATH.name),
+        "shipments_count": s_count,
+        "leads_count": l_count,
+        "audit_events_count": e_count,
+        "serper_live_enabled": bool(os.environ.get("SERPER_API_KEY")),
+        "linkedin_cookies_used": False,
+        "inbox": get_inbox_config_status(),
+        "real_test_pdfs": real_pdfs,
+    }
+
+
+@app.get("/api/shipments")
+def list_shipments(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC", (workspace_id,)
+        ).fetchall()
+    shipments = [row_to_shipment(r) for r in rows]
+    return {"workspace_id": workspace_id, "shipments": shipments, "analytics": _compute_analytics(shipments)}
+
+
+@app.get("/api/shipments/export.csv")
+def export_csv(workspace_id: str = Depends(get_workspace_id)) -> Response:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC", (workspace_id,)
+        ).fetchall()
+    data = export_shipments_csv([row_to_shipment(r) for r in rows])
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="pytan_ledger_{workspace_id}.csv"'},
+    )
+
+
+@app.get("/api/shipments/export.xlsx")
+def export_xlsx(workspace_id: str = Depends(get_workspace_id)) -> Response:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC", (workspace_id,)
+        ).fetchall()
+    data = export_shipments_xlsx([row_to_shipment(r) for r in rows], workspace_id=workspace_id)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="pytan_ledger_{workspace_id}.xlsx"'},
+    )
+
+
+@app.get("/api/routes")
+def get_maritime_routes(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC", (workspace_id,)
+        ).fetchall()
+    return build_routes_geojson([row_to_shipment(r) for r in rows])
+
+
 @app.post("/api/shipments/upload")
-async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_document(
+    file: UploadFile = File(...),
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty file uploaded")
     extracted = extract_maritime_document(file.filename or "document.pdf", raw_bytes)
-    saved = _insert_shipment_records(extracted["records"])
+    saved = _insert_shipment_records(extracted["records"], workspace_id=workspace_id)
     log_event(
         "DOCUMENT_INGESTED",
         f"Parsed {extracted['filename']} ({extracted['page_count']}p) → {len(saved)} container(s)",
         entity_id=saved[0]["id"] if saved else None,
         metadata={"vessel": extracted["vessel"], "pod": extracted["pod"], "mbl": extracted["mbl"]},
+        workspace_id=workspace_id,
     )
     return {"extraction": extracted, "saved_records": saved}
 
 
 @app.post("/api/shipments/test-real-pdf/{filename}")
-def test_real_pdf(filename: str) -> dict[str, Any]:
+def test_real_pdf(filename: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     safe_name = Path(filename).name
     target = REAL_PDF_DIR / safe_name
     if not target.exists() or target.suffix.lower() != ".pdf":
         raise HTTPException(status_code=404, detail=f"Real PDF '{safe_name}' not found")
     extracted = extract_maritime_document(safe_name, target.read_bytes())
-    saved = _insert_shipment_records(extracted["records"])
+    saved = _insert_shipment_records(extracted["records"], workspace_id=workspace_id)
     log_event(
         "REAL_PDF_VERIFIED",
         f"Audited real carrier PDF '{safe_name}' → {len(saved)} container record(s)",
         entity_id=saved[0]["id"] if saved else None,
         metadata={"vessel": extracted["vessel"], "pod": extracted["pod"], "deadline_source": extracted["deadline_source"]},
+        workspace_id=workspace_id,
     )
     return {"extraction": extracted, "saved_records": saved}
 
 
 @app.patch("/api/shipments/{shipment_id}/resolve")
-def resolve_shipment(shipment_id: str) -> dict[str, Any]:
+def resolve_shipment(shipment_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM shipments WHERE id = ?", (shipment_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Shipment not found")
         conn.execute(
@@ -380,76 +457,184 @@ def resolve_shipment(shipment_id: str) -> dict[str, Any]:
             UPDATE shipments
             SET status = 'clean', accuracy = 100, failures_json = '[]',
                 customs_status = 'cleared', freight_hold = 'released'
-            WHERE id = ?
+            WHERE id = ? AND workspace_id = ?
             """,
-            (shipment_id,),
+            (shipment_id, workspace_id),
         )
-        updated = row_to_shipment(conn.execute("SELECT * FROM shipments WHERE id = ?", (shipment_id,)).fetchone())
-    log_event("EXCEPTION_RESOLVED", f"Compliance officer cleared {updated['container']}", entity_id=shipment_id)
+        updated = row_to_shipment(
+            conn.execute("SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)).fetchone()
+        )
+    log_event("EXCEPTION_RESOLVED", f"Compliance officer cleared {updated['container']}", entity_id=shipment_id, workspace_id=workspace_id)
     return {"shipment": updated}
 
 
 @app.delete("/api/shipments/{shipment_id}")
-def delete_shipment(shipment_id: str) -> dict[str, Any]:
+def delete_shipment(shipment_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
-        conn.execute("DELETE FROM shipments WHERE id = ?", (shipment_id,))
-    log_event("RECORD_REMOVED", f"Archived shipment {shipment_id}", entity_id=shipment_id)
+        conn.execute("DELETE FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id))
+    log_event("RECORD_REMOVED", f"Archived shipment {shipment_id}", entity_id=shipment_id, workspace_id=workspace_id)
     return {"deleted": shipment_id}
 
 
-@app.post("/api/shipments/{shipment_id}/dispute-packet")
-def generate_dispute(shipment_id: str) -> dict[str, Any]:
+@app.get("/api/shipments/{shipment_id}/dispute-pdf")
+def download_dispute_pdf(shipment_id: str, workspace_id: str = Depends(get_workspace_id)) -> Response:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM shipments WHERE id = ?", (shipment_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Shipment not found")
+        shipment = row_to_shipment(row)
+        conn.execute("UPDATE shipments SET dispute_generated_at = ? WHERE id = ?", (utc_now(), shipment_id))
+    pdf_bytes = render_dispute_dossier_pdf(shipment)
+    log_event("DISPUTE_PDF_EXPORTED", f"Exported formal dispute dossier PDF for {shipment['container']}", entity_id=shipment_id, workspace_id=workspace_id)
+    filename = f"Dispute_Dossier_{shipment['container']}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/shipments/{shipment_id}/dispute-packet")
+def generate_dispute(shipment_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Shipment not found")
         shipment = row_to_shipment(row)
         conn.execute("UPDATE shipments SET dispute_generated_at = ? WHERE id = ?", (utc_now(), shipment_id))
     packet = build_dispute_packet(shipment)
-    log_event("DISPUTE_GENERATED", f"Generated carrier dispute dossier for {shipment['container']}", entity_id=shipment_id)
+    log_event("DISPUTE_GENERATED", f"Generated carrier dispute dossier for {shipment['container']}", entity_id=shipment_id, workspace_id=workspace_id)
     return packet
 
 
 @app.post("/api/shipments/{shipment_id}/whatsapp-chase")
-def whatsapp_chase(shipment_id: str) -> dict[str, Any]:
+def whatsapp_chase(shipment_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM shipments WHERE id = ?", (shipment_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Shipment not found")
         shipment = row_to_shipment(row)
         conn.execute("UPDATE shipments SET whatsapp_chased_at = ? WHERE id = ?", (utc_now(), shipment_id))
     payload = build_whatsapp_chase_payload(shipment)
-    log_event("WHATSAPP_CHASE", f"Prepared WhatsApp drayage dispatch alert for {shipment['container']}", entity_id=shipment_id)
+    log_event("WHATSAPP_CHASE", f"Prepared WhatsApp drayage dispatch alert for {shipment['container']}", entity_id=shipment_id, workspace_id=workspace_id)
     return payload
 
 
+# ── Batch ZIP 7-Day Historical Leakage Audit Endpoints ──
+@app.post("/api/audit/batch")
+async def batch_audit_zip(
+    file: UploadFile = File(...),
+    client_name: str = Form(default="Prospective Maritime Client"),
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty ZIP archive")
+    audit = run_batch_audit_from_zip(raw, client_name=client_name)
+    log_event(
+        "BATCH_AUDIT_RUN",
+        f"Ran 7-Day Leakage Audit for {client_name}: {audit['documents_audited']} docs, {audit['containers_detected']} boxes",
+        workspace_id=workspace_id,
+    )
+    return {k: v for k, v in audit.items() if k != "records"}
+
+
+@app.post("/api/audit/batch-pdf")
+async def batch_audit_zip_pdf(
+    file: UploadFile = File(...),
+    client_name: str = Form(default="Prospective Maritime Client"),
+    workspace_id: str = Depends(get_workspace_id),
+) -> Response:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty ZIP archive")
+    audit = run_batch_audit_from_zip(raw, client_name=client_name)
+    pdf_bytes = render_batch_audit_pdf(audit)
+    log_event("BATCH_AUDIT_PDF", f"Exported Leakage Audit PDF for {client_name}", workspace_id=workspace_id)
+    safe_client = re.sub(r"[^A-Za-z0-9_\-]", "_", client_name)[:30] or "Client"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="Leakage_Audit_{safe_client}.pdf"'},
+    )
+
+
+@app.get("/api/audit/demo-pdf")
+def demo_batch_audit_pdf(client_name: str = "Demo Freight Forwarder", workspace_id: str = Depends(get_workspace_id)) -> Response:
+    audit = run_batch_audit_from_dir(REAL_PDF_DIR, client_name=client_name)
+    pdf_bytes = render_batch_audit_pdf(audit)
+    log_event("DEMO_AUDIT_PDF", f"Generated sample Leakage Audit PDF from real carrier PDFs for {client_name}", workspace_id=workspace_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="pyTan_7Day_Leakage_Audit_Demo.pdf"'},
+    )
+
+
+# ── Live Shared-Inbox Auto-Ingestion Endpoints ──
+@app.get("/api/inbox/status")
+def inbox_status() -> dict[str, Any]:
+    return get_inbox_config_status()
+
+
+@app.post("/api/inbox/sync")
+async def inbox_sync(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    result = await sync_inbox_now(max_emails=10)
+    saved_total = 0
+    for ext in result.get("extractions", []):
+        saved = _insert_shipment_records(ext["records"], workspace_id=workspace_id)
+        saved_total += len(saved)
+    if saved_total > 0:
+        log_event("INBOX_SYNCED", f"Auto-ingested {saved_total} container(s) from {result['provider']}", workspace_id=workspace_id)
+    return {
+        "status": result["status"],
+        "provider": result["provider"],
+        "documents_ingested": result["documents_ingested"],
+        "containers_saved": saved_total,
+        "message": result.get("message", f"Synced {saved_total} container(s) cleanly."),
+    }
+
+
+# ── Cookie-Free Daily Lead Engine Endpoints ──
 @app.get("/api/leads")
-def list_leads() -> dict[str, Any]:
+def list_leads(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM leads ORDER BY batch_date DESC, icp_score DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM leads WHERE workspace_id = ? ORDER BY batch_date DESC, icp_score DESC", (workspace_id,)
+        ).fetchall()
     leads = [row_to_lead(r) for r in rows]
     return {"leads": leads, "total": len(leads)}
 
 
 @app.post("/api/leads/generate-daily")
-async def generate_daily_leads_endpoint(req: LeadGenerateRequest) -> dict[str, Any]:
+async def generate_daily_leads_endpoint(
+    req: LeadGenerateRequest,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
     count = max(1, min(25, req.count))
     generated = await generate_daily_maritime_leads(regions=req.regions, count=count)
     now = utc_now()
     with get_conn() as conn:
         for lead in generated:
+            lead_id = lead["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{lead['id']}"
             conn.execute(
                 """
                 INSERT OR REPLACE INTO leads (
-                    id, batch_date, created_at, company_name, region, country, port_hub,
+                    id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
                     category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
                     decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
                     whatsapp_link, email, website, outreach_linkedin_dm, outreach_whatsapp_msg,
                     demo_url, status, source_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    lead["id"], lead["batch_date"], now, lead["company_name"], lead["region"],
+                    lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
                     lead["country"], lead["port_hub"], lead["category"], lead["headcount_est"],
                     lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
                     lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
@@ -458,33 +643,41 @@ async def generate_daily_leads_endpoint(req: LeadGenerateRequest) -> dict[str, A
                     lead["demo_url"], lead.get("status", "new"), lead.get("source_mode", "curated_port_registry"),
                 ),
             )
+            lead["id"] = lead_id
     log_event(
         "LEADS_GENERATED",
         f"Generated {len(generated)} cookie-free maritime prospects across {', '.join(req.regions)}",
         metadata={"count": len(generated), "regions": req.regions},
+        workspace_id=workspace_id,
     )
     return {"generated_count": len(generated), "leads": generated}
 
 
 @app.patch("/api/leads/{lead_id}/status")
-def update_lead_status(lead_id: str, body: LeadStatusUpdate) -> dict[str, Any]:
+def update_lead_status(
+    lead_id: str,
+    body: LeadStatusUpdate,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
     allowed = {"new", "contacted", "replied", "audit_booked", "archived"}
     if body.status not in allowed:
         raise HTTPException(status_code=400, detail=f"Status must be one of {sorted(allowed)}")
     with get_conn() as conn:
-        conn.execute("UPDATE leads SET status = ? WHERE id = ?", (body.status, lead_id))
-        row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+        conn.execute("UPDATE leads SET status = ? WHERE id = ? AND workspace_id = ?", (body.status, lead_id, workspace_id))
+        row = conn.execute("SELECT * FROM leads WHERE id = ? AND workspace_id = ?", (lead_id, workspace_id)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Lead not found")
         updated = row_to_lead(row)
-    log_event("LEAD_STATUS_UPDATED", f"{updated['company_name']} marked as {body.status}", entity_id=lead_id)
+    log_event("LEAD_STATUS_UPDATED", f"{updated['company_name']} marked as {body.status}", entity_id=lead_id, workspace_id=workspace_id)
     return {"lead": updated}
 
 
 @app.get("/api/audit-logs")
-def get_audit_logs(limit: int = 100) -> dict[str, Any]:
+def get_audit_logs(limit: int = 100, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY id DESC LIMIT ?", (workspace_id, limit)
+        ).fetchall()
     return {"events": [row_to_event(r) for r in rows]}
 
 

@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react'
+import { api } from '../api/client.js'
 import {
   CarrierBrassBars,
   ContainerShipBlueprint,
-  MaritimeTradeMap,
   NauticalCompassGauge,
 } from './MaritimeGraphics.jsx'
+import { InteractiveNauticalMap } from './InteractiveNauticalMap.jsx'
 
 function fmtMoney(n) {
   return new Intl.NumberFormat('en-US', {
@@ -17,6 +18,7 @@ function fmtMoney(n) {
 export function OperationsDeck({
   shipments,
   analytics,
+  routesGeoJson,
   realPdfs,
   selected,
   onSelect,
@@ -162,10 +164,13 @@ export function OperationsDeck({
         {/* Right: Global Shipping Corridor Map + Real PDF Document Intake */}
         <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="panel-header" style={{ marginBottom: 0 }}>
-            <span className="panel-title">Global Port Corridors</span>
-            <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>8 HUBS</span>
+            <span className="panel-title">Live Ocean Corridors (MapLibre + OpenSeaMap)</span>
+            <span className="mono" style={{ fontSize: 10.5, color: 'var(--brass)' }}>SEAROUTE</span>
           </div>
-          <MaritimeTradeMap activePorts={activePorts} />
+          <InteractiveNauticalMap
+            routesGeoJson={routesGeoJson}
+            selectedContainer={selected?.container}
+          />
 
           {/* Live Upload Dropzone */}
           <div
@@ -271,7 +276,7 @@ export function OperationsDeck({
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Filter container, vessel, port, MBL..."
                 aria-label="Filter containers"
-                style={{ width: 220 }}
+                style={{ width: 200 }}
               />
               {['all', 'exception', 'critical', 'urgent', 'clean'].map((st) => (
                 <button
@@ -284,6 +289,21 @@ export function OperationsDeck({
                   {st}
                 </button>
               ))}
+              <a
+                href={api.getExportXlsxUrl()}
+                className="btn-secondary"
+                style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11 }}
+              >
+                <i className="ti ti-file-spreadsheet" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
+                Excel
+              </a>
+              <a
+                href={api.getExportCsvUrl()}
+                className="btn-ghost"
+                style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11 }}
+              >
+                CSV
+              </a>
             </div>
           </div>
 
@@ -414,8 +434,19 @@ export function OperationsDeck({
 
                 <button type="button" className="btn-secondary" onClick={() => onOpenDispute(selected.id)} style={{ justifyContent: 'center' }}>
                   <i className="ti ti-file-certificate" style={{ color: 'var(--brass)' }} aria-hidden="true" />
-                  Generate FMC / Carrier Dispute Packet
+                  Preview FMC / Carrier Dispute Notice
                 </button>
+
+                <a
+                  href={api.getDisputePdfUrl(selected.id)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-secondary"
+                  style={{ justifyContent: 'center', textDecoration: 'none' }}
+                >
+                  <i className="ti ti-download" style={{ color: 'var(--brass-bright)' }} aria-hidden="true" />
+                  Download Formal Dispute PDF Dossier
+                </a>
 
                 <button type="button" className="btn-ghost" onClick={() => onDelete(selected.id)} style={{ justifyContent: 'center', color: 'var(--status-alert)' }}>
                   Archive Record

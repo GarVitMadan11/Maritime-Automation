@@ -84,3 +84,42 @@ def test_api_health_and_daily_15_lead_generation():
         assert data["generated_count"] == 15
         regions_hit = {l["region"] for l in data["leads"]}
         assert len(regions_hit) >= 5
+
+        # Verify live searoute ocean corridors GeoJSON
+        routes = c.get("/api/routes")
+        assert routes.status_code == 200
+        gj = routes.json()
+        assert gj["type"] == "FeatureCollection"
+        route_feats = [f for f in gj["features"] if f["properties"].get("kind") == "route"]
+        assert len(route_feats) >= 3
+        assert route_feats[0]["properties"]["distance_nm"] > 100
+
+        # Verify formal ReportLab FMC/Carrier Dispute Dossier PDF export
+        shipments = c.get("/api/shipments").json()["shipments"]
+        pdf_resp = c.get(f"/api/shipments/{shipments[0]['id']}/dispute-pdf")
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers["content-type"] == "application/pdf"
+        assert pdf_resp.content[:4] == b"%PDF"
+
+        # Verify Excel (.xlsx) & CSV exports
+        xlsx_resp = c.get("/api/shipments/export.xlsx")
+        assert xlsx_resp.status_code == 200
+        assert xlsx_resp.content[:2] == b"PK"  # ZIP/XLSX magic header
+        csv_resp = c.get("/api/shipments/export.csv")
+        assert csv_resp.status_code == 200
+        assert "Container" in csv_resp.text
+
+        # Verify 7-Day Batch Leakage Audit PDF from real PDFs
+        audit_pdf = c.get("/api/audit/demo-pdf?client_name=Apex+Maritime")
+        assert audit_pdf.status_code == 200
+        assert audit_pdf.content[:4] == b"%PDF"
+
+        # Verify multi-tenant workspace isolation
+        isolated = c.get("/api/shipments", headers={"X-Workspace-Id": "isolated-client-test"})
+        assert isolated.status_code == 200
+        assert len(isolated.json()["shipments"]) == 0
+
+        # Verify inbox sync endpoint responds cleanly when unconfigured
+        inbox_resp = c.post("/api/inbox/sync")
+        assert inbox_resp.status_code == 200
+        assert inbox_resp.json()["status"] in {"not_configured", "synced"}

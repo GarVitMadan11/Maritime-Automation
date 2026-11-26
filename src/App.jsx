@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from './api/client.js'
+import { api, setApiWorkspace } from './api/client.js'
 import { VesselCrestMark } from './components/MaritimeGraphics.jsx'
 import { OperationsDeck } from './components/OperationsDeck.jsx'
 import { LeadCommandCenter } from './components/LeadCommandCenter.jsx'
@@ -13,9 +13,12 @@ const NAV_ITEMS = [
 
 export default function App() {
   const [tab, setTab] = useState('ops')
+  const [workspaceId, setWorkspaceId] = useState('default')
   const [prospectName, setProspectName] = useState('')
+  const [inboxSyncMsg, setInboxSyncMsg] = useState('')
   const [shipments, setShipments] = useState([])
   const [analytics, setAnalytics] = useState({})
+  const [routesGeoJson, setRoutesGeoJson] = useState(null)
   const [leads, setLeads] = useState([])
   const [auditEvents, setAuditEvents] = useState([])
   const [health, setHealth] = useState(null)
@@ -30,14 +33,16 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sRes, lRes, hRes, aRes] = await Promise.all([
+      const [sRes, rRes, lRes, hRes, aRes] = await Promise.all([
         api.getShipments(),
+        api.getRoutes(),
         api.getLeads(),
         api.getHealth(),
         api.getAuditLogs(),
       ])
       setShipments(sRes.shipments || [])
       setAnalytics(sRes.analytics || {})
+      setRoutesGeoJson(rRes)
       setLeads(lRes.leads || [])
       setHealth(hRes)
       setAuditEvents(aRes.events || [])
@@ -165,6 +170,23 @@ export default function App() {
     await refreshAll()
   }
 
+  const handleWorkspaceChange = (nextWs) => {
+    setWorkspaceId(nextWs)
+    setApiWorkspace(nextWs)
+    setSelected(null)
+    setTimeout(() => refreshAll(), 0)
+  }
+
+  const handleSyncInbox = async () => {
+    try {
+      const res = await api.syncInbox()
+      setInboxSyncMsg(res.message || `${res.status}: ${res.containers_saved} saved`)
+      await refreshAll()
+    } catch (err) {
+      setInboxSyncMsg(err.message)
+    }
+  }
+
   return (
     <div className="app-shell">
       {/* Left Architectural Icon Rail (Reference Design Pattern) */}
@@ -202,13 +224,25 @@ export default function App() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <select
+              aria-label="Active client workspace"
+              value={workspaceId}
+              onChange={(e) => handleWorkspaceChange(e.target.value)}
+              style={{ fontSize: 12, padding: '5px 9px' }}
+            >
+              {(health?.workspaces || ['default']).map((ws) => (
+                <option key={ws} value={ws}>Workspace: {ws}</option>
+              ))}
+              <option value="pioneer-client-1">Workspace: pioneer-client-1</option>
+              <option value="jebel-ali-ops">Workspace: jebel-ali-ops</option>
+            </select>
             <input
               type="text"
               value={prospectName}
               onChange={(e) => setProspectName(e.target.value)}
               placeholder="Personalize for client..."
               aria-label="Personalize view for client"
-              style={{ width: 185, fontSize: 12, padding: '5px 10px' }}
+              style={{ width: 170, fontSize: 12, padding: '5px 10px' }}
             />
             <button type="button" className="btn-secondary" onClick={refreshAll} style={{ padding: '6px 11px', fontSize: 12 }}>
               <i className="ti ti-refresh" aria-hidden="true" />
@@ -228,6 +262,7 @@ export default function App() {
             <OperationsDeck
               shipments={shipments}
               analytics={analytics}
+              routesGeoJson={routesGeoJson}
               realPdfs={health?.real_test_pdfs || []}
               selected={selected}
               onSelect={setSelected}
@@ -253,7 +288,12 @@ export default function App() {
           )}
 
           {tab === 'commercial' && (
-            <PricingAndSystem health={health} auditEvents={auditEvents} />
+            <PricingAndSystem
+              health={health}
+              auditEvents={auditEvents}
+              onSyncInbox={handleSyncInbox}
+              inboxSyncMsg={inboxSyncMsg}
+            />
           )}
         </main>
       </div>

@@ -1,5 +1,6 @@
 """
-pyTan Maritime Operations — Persistence Layer (SQLite / PostgreSQL-ready)
+pyTan Maritime Operations — Multi-Tenant Persistence Layer (SQLite / PostgreSQL-ready)
+Supports isolated client workspaces via `workspace_id` with automatic safe migration.
 """
 from __future__ import annotations
 
@@ -31,12 +32,19 @@ def get_conn() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS shipments (
                 id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
                 created_at TEXT NOT NULL,
                 vessel TEXT NOT NULL,
                 voyage TEXT,
@@ -70,6 +78,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS leads (
                 id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
                 batch_date TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 company_name TEXT NOT NULL,
@@ -97,6 +106,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS audit_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
                 timestamp TEXT NOT NULL,
                 event_type TEXT NOT NULL,
                 entity_id TEXT,
@@ -105,13 +115,23 @@ def init_db() -> None:
             );
             """
         )
+        # Safe migrations for pre-existing local SQLite databases
+        _ensure_column(conn, "shipments", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+        _ensure_column(conn, "leads", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+        _ensure_column(conn, "audit_events", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
 
 
-def log_event(event_type: str, summary: str, entity_id: str | None = None, metadata: dict[str, Any] | None = None) -> None:
+def log_event(
+    event_type: str,
+    summary: str,
+    entity_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    workspace_id: str = "default",
+) -> None:
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO audit_events (timestamp, event_type, entity_id, summary, metadata_json) VALUES (?, ?, ?, ?, ?)",
-            (utc_now(), event_type, entity_id, summary, json.dumps(metadata or {})),
+            "INSERT INTO audit_events (workspace_id, timestamp, event_type, entity_id, summary, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (workspace_id, utc_now(), event_type, entity_id, summary, json.dumps(metadata or {})),
         )
 
 

@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { api } from '../api/client.js'
 
 const TIERS = [
   {
@@ -27,11 +28,30 @@ const TIERS = [
   },
 ]
 
-export function PricingAndSystem({ health, auditEvents }) {
+export function PricingAndSystem({ health, auditEvents, onSyncInbox, inboxSyncMsg }) {
   const [monthlyContainers, setMonthlyContainers] = useState(250)
   const [avgPenalty, setAvgPenalty] = useState(780)
+  const [auditClient, setAuditClient] = useState('')
+  const [auditBusy, setAuditBusy] = useState(false)
+  const zipRef = useRef(null)
   const annualExposure = monthlyContainers * avgPenalty * 12 * 0.14
   const estSavings = Math.round(annualExposure * 0.72)
+
+  const handleZipUpload = async (file) => {
+    if (!file) return
+    setAuditBusy(true)
+    try {
+      const blob = await api.uploadBatchAuditZip(file, auditClient || 'Prospective Maritime Client')
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `Leakage_Audit_${(auditClient || 'Client').replace(/\s+/g, '_')}.pdf`
+      a.click()
+      URL.revokeObjectURL(url)
+    } finally {
+      setAuditBusy(false)
+    }
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -69,6 +89,72 @@ export function PricingAndSystem({ health, auditEvents }) {
           ))}
         </div>
       </section>
+
+      {/* Batch ZIP Leakage Audit Generator + Live Inbox Auto-Ingestion */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+        <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="panel-title">7-Day Historical Leakage Audit Generator (Batch ZIP → PDF)</div>
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+            Drop a prospect&apos;s `.zip` archive of carrier Arrival Notice PDFs to generate an executive Demurrage &amp; Detention Leakage Audit PDF ready for sales calls.
+          </p>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              value={auditClient}
+              onChange={(e) => setAuditClient(e.target.value)}
+              placeholder="Prospect company name..."
+              aria-label="Prospect company name for audit report"
+              style={{ flex: 1, minWidth: 180 }}
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={auditBusy}
+              onClick={() => zipRef.current?.click()}
+            >
+              <i className="ti ti-file-zip" aria-hidden="true" />
+              {auditBusy ? 'Auditing ZIP...' : 'Upload ZIP → Audit PDF'}
+            </button>
+            <a
+              href={api.getDemoAuditPdfUrl(auditClient || 'Demo Maritime Operator')}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-secondary"
+              style={{ textDecoration: 'none' }}
+            >
+              Sample Audit PDF
+            </a>
+            <input
+              ref={zipRef}
+              type="file"
+              accept=".zip"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                if (e.target.files?.[0]) handleZipUpload(e.target.files[0])
+                e.target.value = ''
+              }}
+            />
+          </div>
+        </section>
+
+        <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="panel-title">Shared Inbox Auto-Ingestion (IMAP SSL &amp; Microsoft 365 Graph)</div>
+          <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+            Provider:{' '}
+            <span className="mono" style={{ color: health?.inbox?.configured ? 'var(--status-ok)' : 'var(--brass-bright)' }}>
+              {health?.inbox?.provider || 'unconfigured'}
+            </span>
+            {health?.inbox?.mailbox ? ` · ${health.inbox.mailbox}` : ' · Configure MARITIME_EMAIL or MS_GRAPH_ACCESS_TOKEN in .env'}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button type="button" className="btn-secondary" onClick={onSyncInbox}>
+              <i className="ti ti-mail-forward" style={{ color: 'var(--brass)' }} aria-hidden="true" />
+              Run Inbox Attachment Sync Now
+            </button>
+            {inboxSyncMsg && <span style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>{inboxSyncMsg}</span>}
+          </div>
+        </section>
+      </div>
 
       {/* ROI Simulator + System Health */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
