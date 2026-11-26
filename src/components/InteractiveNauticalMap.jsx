@@ -9,6 +9,7 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
   const containerRef = useRef(null)
   const mapRef = useRef(null)
+  const mapLoadedRef = useRef(false)
   const latestGeoJsonRef = useRef(routesGeoJson)
   const [activeRouteInfo, setActiveRouteInfo] = useState(null)
 
@@ -20,6 +21,9 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
     const map = new maplibregl.Map({
       container: containerRef.current,
       attributionControl: false,
+      renderWorldCopies: false,
+      minZoom: 0.9,
+      maxBounds: [[-180, -72], [180, 82]],
       style: {
         version: 8,
         sources: {
@@ -49,13 +53,14 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
           },
         ],
       },
-      center: [24, 22],
-      zoom: 1.35,
+      center: [18, 20],
+      zoom: 1.15,
     })
 
     map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'top-right')
 
     map.on('load', () => {
+      mapLoadedRef.current = true
       map.addSource('maritime-routes', {
         type: 'geojson',
         data: latestGeoJsonRef.current || { type: 'FeatureCollection', features: [] },
@@ -76,8 +81,8 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
             'urgent', '#ecc082',
             '#dea35c',
           ],
-          'line-width': 2.6,
-          'line-opacity': 0.92,
+          'line-width': 2.8,
+          'line-opacity': 0.95,
         },
       })
 
@@ -87,7 +92,7 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
         source: 'maritime-routes',
         filter: ['==', ['get', 'kind'], 'port'],
         paint: {
-          'circle-radius': 4.5,
+          'circle-radius': 5,
           'circle-color': '#ecc082',
           'circle-stroke-width': 1.5,
           'circle-stroke-color': '#121315',
@@ -104,6 +109,7 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
 
     mapRef.current = map
     return () => {
+      mapLoadedRef.current = false
       map.remove()
       mapRef.current = null
     }
@@ -111,13 +117,9 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
 
   useEffect(() => {
     const map = mapRef.current
-    if (!map || !routesGeoJson) return
-    const updateData = () => {
-      const src = map.getSource('maritime-routes')
-      if (src) src.setData(routesGeoJson)
-    }
-    if (map.isStyleLoaded()) updateData()
-    else map.once('load', updateData)
+    if (!map || !routesGeoJson || !mapLoadedRef.current) return
+    const src = map.getSource('maritime-routes')
+    if (src) src.setData(routesGeoJson)
   }, [routesGeoJson])
 
   const selectedRoute = routesGeoJson?.features?.find(

@@ -5,20 +5,29 @@ import { OperationsDeck } from './components/OperationsDeck.jsx'
 import { LeadCommandCenter } from './components/LeadCommandCenter.jsx'
 import { PricingAndSystem } from './components/PricingAndSystem.jsx'
 
-const NAV_ITEMS = [
+const CLIENT_NAV_ITEMS = [
   { id: 'ops', label: 'Shipments', icon: 'ti-ship' },
-  { id: 'leads', label: 'Daily Leads', icon: 'ti-users' },
   { id: 'commercial', label: 'Audits & Tools', icon: 'ti-file-analytics' },
 ]
 
+const OWNER_ONLY_TAB = { id: 'leads', label: 'Daily Leads', icon: 'ti-users' }
+
 export default function App() {
-  const [tab, setTab] = useState('ops')
+  const isStandaloneLeads = new URLSearchParams(window.location.search).get('mode') === 'leads-only'
+  const [tab, setTab] = useState(isStandaloneLeads ? 'leads' : 'ops')
+  const [ownerMode, setOwnerMode] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('owner') === '1' || params.get('mode') === 'leads-only') {
+      sessionStorage.setItem('pytan_owner_mode', '1')
+      return true
+    }
+    return sessionStorage.getItem('pytan_owner_mode') === '1'
+  })
   const [workspaceId, setWorkspaceId] = useState('default')
   const [prospectName, setProspectName] = useState('')
   const [inboxSyncMsg, setInboxSyncMsg] = useState('')
   const [shipments, setShipments] = useState([])
   const [analytics, setAnalytics] = useState({})
-  const [routesGeoJson, setRoutesGeoJson] = useState(null)
   const [leads, setLeads] = useState([])
   const [auditEvents, setAuditEvents] = useState([])
   const [health, setHealth] = useState(null)
@@ -33,16 +42,14 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sRes, rRes, lRes, hRes, aRes] = await Promise.all([
+      const [sRes, lRes, hRes, aRes] = await Promise.all([
         api.getShipments(),
-        api.getRoutes(),
         api.getLeads(),
         api.getHealth(),
         api.getAuditLogs(),
       ])
       setShipments(sRes.shipments || [])
       setAnalytics(sRes.analytics || {})
-      setRoutesGeoJson(rRes)
       setLeads(lRes.leads || [])
       setHealth(hRes)
       setAuditEvents(aRes.events || [])
@@ -61,6 +68,23 @@ export default function App() {
     if (p) setProspectName(p)
     refreshAll()
   }, [refreshAll])
+
+  // Private owner shortcut: Ctrl+Shift+L toggles the hidden Daily Leads tab
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault()
+        setOwnerMode((prev) => {
+          const next = !prev
+          sessionStorage.setItem('pytan_owner_mode', next ? '1' : '0')
+          if (!next) setTab((t) => (t === 'leads' ? 'ops' : t))
+          return next
+        })
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   // Fallback for browsers without <dialog closedby="any"> support (modern-web-guidance)
   useEffect(() => {
@@ -198,6 +222,44 @@ export default function App() {
     }
   }
 
+  if (isStandaloneLeads) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', height: '100dvh', background: 'var(--bg-canvas)' }}>
+        <header className="topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div className="rail-brand-mark" style={{ width: 30, height: 30 }}>
+              <VesselCrestMark size={17} />
+            </div>
+            <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--ink-primary)' }}>
+              pyTan Maritime <span style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>/ Private Lead Engine Desktop</span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="badge badge-clean">Cookie-Free Discovery</span>
+            <button type="button" className="btn-secondary" onClick={refreshAll} style={{ padding: '6px 11px', fontSize: 12 }}>
+              <i className="ti ti-refresh" aria-hidden="true" />
+              Refresh
+            </button>
+          </div>
+        </header>
+        <main className="main-scroll">
+          {errorMsg && (
+            <div className="panel" style={{ marginBottom: 14, borderColor: 'rgba(207,110,92,0.4)', color: 'var(--status-alert)', fontSize: 12.5 }}>
+              {errorMsg}
+            </div>
+          )}
+          <LeadCommandCenter
+            leads={leads}
+            generating={generatingLeads}
+            serperLive={Boolean(health?.serper_live_enabled)}
+            onGenerateDaily={handleGenerateDailyLeads}
+            onUpdateStatus={handleUpdateLeadStatus}
+          />
+        </main>
+      </div>
+    )
+  }
+
   return (
     <div className="app-shell">
       {/* Left Labeled Navigation Sidebar */}
@@ -211,7 +273,7 @@ export default function App() {
             <div style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>Port Fee Shield</div>
           </div>
         </div>
-        {NAV_ITEMS.map((item) => (
+        {(ownerMode ? [...CLIENT_NAV_ITEMS, OWNER_ONLY_TAB] : CLIENT_NAV_ITEMS).map((item) => (
           <button
             key={item.id}
             type="button"
@@ -278,7 +340,6 @@ export default function App() {
             <OperationsDeck
               shipments={shipments}
               analytics={analytics}
-              routesGeoJson={routesGeoJson}
               realPdfs={health?.real_test_pdfs || []}
               selected={selected}
               onSelect={setSelected}

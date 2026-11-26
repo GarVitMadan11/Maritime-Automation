@@ -5,7 +5,6 @@ import {
   ContainerShipBlueprint,
   NauticalCompassGauge,
 } from './MaritimeGraphics.jsx'
-import { InteractiveNauticalMap } from './InteractiveNauticalMap.jsx'
 
 function fmtUsd(n) {
   return new Intl.NumberFormat('en-US', {
@@ -34,7 +33,6 @@ function statusLabel(st) {
 export function OperationsDeck({
   shipments,
   analytics,
-  routesGeoJson,
   realPdfs,
   selected,
   onSelect,
@@ -454,17 +452,80 @@ export function OperationsDeck({
         </aside>
       </div>
 
-      {/* ── Row 4: Secondary Visual Insights Below the Fold (Zero Top Clutter) ── */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 16 }}>
-        <section className="panel">
+      {/* ── Row 4: 72-Hour Priority Action Queue + Readiness & Carrier Breakdown ── */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: 16 }}>
+        <section className="panel" aria-label="72-hour priority action queue">
           <div className="panel-header">
-            <span className="panel-title">Live Ocean Shipping Routes</span>
-            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>Click any brass route for nautical miles</span>
+            <span className="panel-title">Priority Action Queue (Next 72 Hours &amp; Exceptions)</span>
+            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>Sorted by highest daily penalty</span>
           </div>
-          <InteractiveNauticalMap
-            routesGeoJson={routesGeoJson}
-            selectedContainer={selected?.container}
-          />
+
+          {(() => {
+            const urgentItems = [...shipments]
+              .filter((s) => s.status === 'exception' || s.status === 'critical' || (s.days_left !== null && s.days_left <= 3))
+              .sort((a, b) => (b.daily_tariff_usd || 0) - (a.daily_tariff_usd || 0))
+
+            if (urgentItems.length === 0) {
+              return (
+                <div style={{ padding: '22px 12px', color: 'var(--status-ok)', fontSize: 13 }}>
+                  All containers are currently on track with more than 3 free days remaining.
+                </div>
+              )
+            }
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {urgentItems.slice(0, 6).map((item) => (
+                  <div
+                    key={item.id}
+                    onClick={() => onSelect(item)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      padding: '10px 12px',
+                      background: 'var(--bg-inset)',
+                      border: `1px solid ${selected?.id === item.id ? 'var(--brass)' : 'var(--border-subtle)'}`,
+                      borderRadius: 'var(--radius-sm)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="mono" style={{ fontWeight: 600 }}>{item.container}</span>
+                        <span className={`badge badge-${item.status}`}>{statusLabel(item.status)}</span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                        {item.pod} · {item.days_left === null ? 'Free storage date missing' : item.days_left < 0 ? `${Math.abs(item.days_left)}d overdue` : `${item.days_left}d left`} · <span className="mono" style={{ color: 'var(--brass-bright)' }}>{fmtLocalRate(item)}</span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '5px 9px', fontSize: 11.5 }}
+                        onClick={() => onOpenWhatsapp(item.id)}
+                      >
+                        <i className="ti ti-brand-whatsapp" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
+                        Chase
+                      </button>
+                      <a
+                        href={api.getDisputePdfUrl(item.id)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn-ghost"
+                        style={{ padding: '5px 9px', fontSize: 11.5, textDecoration: 'none' }}
+                      >
+                        Dispute PDF
+                      </a>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          })()}
         </section>
 
         <section className="panel" style={{ display: 'grid', gridTemplateColumns: '185px 1fr', gap: 16, alignItems: 'center' }}>
