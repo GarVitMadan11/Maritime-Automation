@@ -254,6 +254,7 @@ export default function App() {
             serperLive={Boolean(health?.serper_live_enabled)}
             onGenerateDaily={handleGenerateDailyLeads}
             onUpdateStatus={handleUpdateLeadStatus}
+            onRefresh={refreshAll}
           />
         </main>
       </div>

@@ -1,23 +1,20 @@
 """
-pyTan Maritime Lead Intelligence Engine (100% LinkedIn-Cookie-Free)
+pyTan Maritime Lead Intelligence Engine v2.0 (100% LinkedIn-Cookie-Free)
 
-Generates 15 daily high-fit mid-market maritime prospects across global port hubs
-(US, UK, Western Europe, Australia, Gulf/GCC, South America, India).
-
-Safety Architecture:
-- NEVER touches LinkedIn session cookies (`li_at`) or automated LinkedIn logins.
-- Excludes Tier-1 enterprise giants (DHL, Kuehne+Nagel, DSV, Expeditors, Maersk,
-  MSC, CMA CGM, C.H. Robinson, DB Schenker, Nippon Express) that build in-house.
-- Targets the Goldilocks segment: 15-150 employee independent NVOCCs, Freight
-  Forwarders, Customs Brokers/CHAs, and Port Drayage fleets moving 80-1,500 TEU/mo.
-- Supports LIVE Google Index discovery via Serper.dev (`SERPER_API_KEY` env var)
-  using `site:linkedin.com/in/` queries + public website WhatsApp extraction,
-  AND includes a rich curated maritime registry pool so it works out of the box.
+Upgrades in v2.0:
+- Smart LinkedIn title/snippet parser extracting real Company Name & First Name
+  (handles "at Company", "@ Company", "Founder, Company", "Experience: Company").
+- Cross-day deduplication against SQLite `linkedin_url`s + automatic Serper page
+  rotation so every daily batch surfaces 15 brand-new decision-makers.
+- Balanced multi-region quota allocation across US, UK, Europe, Australia, Gulf,
+  South America, and India (prevents Query #1 from consuming all 15 slots).
+- On-demand public company website + WhatsApp/phone/email enrichment (`enrich_lead_contact`)
+  that never touches LinkedIn cookies and conserves Serper credits.
 """
 from __future__ import annotations
 
 import hashlib
-import json
+import math
 import os
 import re
 from datetime import date
@@ -30,12 +27,35 @@ ENTERPRISE_BLACKLIST = {
     "dhl", "kuehne", "nagel", "dsv", "expeditors", "c.h. robinson", "ch robinson",
     "maersk", "msc", "cma cgm", "hapag-lloyd", "db schenker", "nippon express",
     "ceva logistics", "geodis", "bollore", "hellmann", "flexport", "fedex", "ups",
+    "amazon", "walmart", "target", "xpo logistics", "jb hunt", "j.b. hunt",
 }
 
-# Verified mid-market maritime archetypes & regional port-hub registry pool
-# (Independent NVOCCs, Customs Brokers, Drayage Operators, Regional Forwarders: 15-150 staff)
+DECISION_MAKER_KEYWORDS = (
+    "owner", "founder", "co-founder", "managing director", "director", "president",
+    "vp", "vice president", "partner", "head of", "general manager", "manager",
+    "chief", "ceo", "coo", "principal", "broker", "diretor", "gerente", "leiter",
+)
+
+# 14 rotating global port queries across all 7 target regions
+LIVE_PORT_QUERIES: list[tuple[str, str, str, str]] = [
+    ("US", "United States", "Port of NY/NJ (USNYC)", 'site:linkedin.com/in/ ("Owner" OR "VP Operations" OR "Import Manager" OR "Managing Director") ("freight forwarder" OR "customs broker" OR "drayage") ("New Jersey" OR "New York")'),
+    ("US", "United States", "Port of Savannah (USSAV)", 'site:linkedin.com/in/ ("Owner" OR "President" OR "Operations Director" OR "Customs Broker") ("freight" OR "drayage" OR "NVOCC") "Savannah"'),
+    ("US", "United States", "Port of Houston (USHOU)", 'site:linkedin.com/in/ ("Owner" OR "Operations Director" OR "VP") ("drayage" OR "NVOCC" OR "ocean freight") "Houston"'),
+    ("US", "United States", "LA / Long Beach (USLAX)", 'site:linkedin.com/in/ ("Owner" OR "Import Manager" OR "Director") ("drayage" OR "customs broker" OR "freight forwarding") ("Long Beach" OR "Los Angeles")'),
+    ("UK", "United Kingdom", "Port of Felixstowe (GBFXT)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Director" OR "Import Manager") ("freight forwarding" OR "customs clearance" OR "sea freight") ("Felixstowe" OR "Suffolk")'),
+    ("UK", "United Kingdom", "Port of Southampton (GBSOU)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Director" OR "Sea Freight") ("freight forwarding" OR "container haulage") ("Southampton" OR "London Gateway")'),
+    ("Europe", "Netherlands", "Port of Rotterdam (NLRTM)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Manager" OR "Ocean Freight") ("freight forwarding" OR "customs" OR "expeditie") "Rotterdam"'),
+    ("Europe", "Belgium", "Port of Antwerp (BEANR)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Manager" OR "General Manager") ("sea freight" OR "freight forwarding" OR "customs") "Antwerp"'),
+    ("Europe", "Germany", "Port of Hamburg (DEHAM)", 'site:linkedin.com/in/ ("Geschäftsführer" OR "Managing Director" OR "Seefracht") ("Spedition" OR "freight forwarding") "Hamburg"'),
+    ("Australia", "Australia", "Port Botany / Melbourne (AUSYD)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Manager" OR "Customs Broker") ("freight forwarding" OR "customs brokerage") ("Sydney" OR "Melbourne")'),
+    ("Gulf", "United Arab Emirates", "Jebel Ali Port, Dubai (AEJEA)", 'site:linkedin.com/in/ ("Managing Director" OR "Operations Manager" OR "General Manager") ("freight forwarding" OR "clearing" OR "NVOCC") ("Dubai" OR "Jebel Ali")'),
+    ("Gulf", "Saudi Arabia", "Dammam / Jeddah (SADMM)", 'site:linkedin.com/in/ ("Operations Manager" OR "General Manager" OR "Director") ("customs clearance" OR "freight forwarding") ("Dammam" OR "Jeddah")'),
+    ("South America", "Brazil", "Port of Santos (BRSSZ)", 'site:linkedin.com/in/ ("Diretor" OR "Sócio" OR "Gerente de Operações") ("despacho aduaneiro" OR "agenciamento" OR "freight") ("Santos" OR "Callao")'),
+    ("India", "India", "Nhava Sheva / Mundra (INNSA)", 'site:linkedin.com/in/ ("Director" OR "Managing Director" OR "Partner") ("freight forwarding" OR "customs broker" OR "CHA") ("Mumbai" OR "Nhava Sheva" OR "Mundra")'),
+]
+
+# Curated fallback registry pool (used only if SERPER_API_KEY is not set or needs fill)
 MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
-    # ── UNITED STATES (USEC / USGC / USWC) ──
     {
         "company_name": "Atlantic Coast Maritime Logistics",
         "region": "US",
@@ -46,12 +66,9 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "420 TEU/mo",
         "decision_maker_name": "Import Operations Director",
         "decision_maker_role": "VP of Ocean Import Operations",
-        "linkedin_query": 'site:linkedin.com/in/ ("VP Operations" OR "Import Manager" OR "Director") "Atlantic Coast" "freight" "New Jersey"',
         "website": "https://www.fmc.gov/oti/",
         "whatsapp_number": "",
-        "icp_reasons": ["FMC-licensed mid-market forwarder", "High NY/NJ terminal demurrage exposure ($310+/day)", "Zero internal software engineering team"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
+        "icp_reasons": ["FMC-licensed mid-market forwarder", "High NY/NJ terminal demurrage exposure", "Zero internal software engineering team"],
     },
     {
         "company_name": "Savannah Harbor Customs & Freight",
@@ -63,48 +80,10 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "310 TEU/mo",
         "decision_maker_name": "Managing Partner",
         "decision_maker_role": "Licensed Customs Broker / Owner",
-        "linkedin_query": 'site:linkedin.com/in/ ("Licensed Customs Broker" OR "Owner" OR "Operations Manager") "Savannah" "freight"',
         "website": "https://www.fmc.gov/oti/",
         "whatsapp_number": "",
-        "icp_reasons": ["Garden City Terminal congestion & LFD slippage", "Broker absorbs client blame on missed arrival notices", "26 staff — direct founder decision cycle"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $650 (credited) | Setup $3,000 | $1,450/mo",
+        "icp_reasons": ["Garden City Terminal congestion & LFD slippage", "Broker absorbs client blame on missed arrival notices", "Direct founder decision cycle"],
     },
-    {
-        "company_name": "Bayou Intermodal & Port Drayage LLC",
-        "region": "US",
-        "country": "United States",
-        "port_hub": "Port of Houston (USHOU)",
-        "category": "Port Drayage & Container Hauling",
-        "headcount_est": "54 employees",
-        "monthly_teu_est": "680 TEU/mo",
-        "decision_maker_name": "Director of Dispatch",
-        "decision_maker_role": "Operations & Drayage Director",
-        "linkedin_query": 'site:linkedin.com/in/ ("Drayage" OR "Dispatch Director" OR "Operations Manager") "Houston" "container"',
-        "website": "https://porthouston.com/",
-        "whatsapp_number": "",
-        "icp_reasons": ["Barbours Cut / Bayport empty-return detention disputes", "Manual driver scheduling via SMS/WhatsApp", "High ROI on FMC OSRA 2022 dispute packets"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
-    },
-    {
-        "company_name": "Pacific Basin Cold Chain Forwarders",
-        "region": "US",
-        "country": "United States",
-        "port_hub": "Los Angeles / Long Beach (USLAX)",
-        "category": "Reefer & Perishables Ocean Forwarder",
-        "headcount_est": "45 employees",
-        "monthly_teu_est": "390 TEU/mo (Reefer)",
-        "decision_maker_name": "Head of Reefer Imports",
-        "decision_maker_role": "Director of Import Compliance",
-        "linkedin_query": 'site:linkedin.com/in/ ("Import Manager" OR "Ocean Freight") "Long Beach" "reefer" OR "perishables"',
-        "website": "https://www.fmc.gov/oti/",
-        "whatsapp_number": "",
-        "icp_reasons": ["Reefer demurrage runs $420-$650/day after 2-3 free days", "Single saved box pays 2 months of retainer", "Independent mid-market operator"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $950 (credited) | Setup $4,500 | $2,200/mo",
-    },
-    # ── UNITED KINGDOM ──
     {
         "company_name": "Suffolk Maritime & Customs Services Ltd",
         "region": "UK",
@@ -115,31 +94,10 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "350 TEU/mo",
         "decision_maker_name": "Operations Director",
         "decision_maker_role": "Director — Sea Freight Imports",
-        "linkedin_query": 'site:linkedin.com/in/ ("Operations Director" OR "Sea Freight Manager") "Felixstowe" "freight forwarding"',
         "website": "https://bifa.org/members/",
         "whatsapp_number": "",
-        "icp_reasons": ["BIFA independent forwarder at UK's busiest container port", "Post-Brexit CDS customs holds trigger sudden quay rent", "No in-house engineering staff"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $650 (credited) | Setup $3,000 | $1,450/mo",
+        "icp_reasons": ["BIFA independent forwarder at UK's busiest port", "Post-Brexit CDS customs holds trigger sudden quay rent", "No in-house engineering staff"],
     },
-    {
-        "company_name": "Solent Ocean Freight & Haulage Ltd",
-        "region": "UK",
-        "country": "United Kingdom",
-        "port_hub": "Port of Southampton (GBSOU)",
-        "category": "Independent NVOCC & Port Haulage",
-        "headcount_est": "42 employees",
-        "monthly_teu_est": "410 TEU/mo",
-        "decision_maker_name": "Managing Director",
-        "decision_maker_role": "Managing Director",
-        "linkedin_query": 'site:linkedin.com/in/ ("Managing Director" OR "Import Manager") "Southampton" "container" "freight"',
-        "website": "https://bifa.org/members/",
-        "whatsapp_number": "",
-        "icp_reasons": ["DP World Southampton VBS slot pressure", "Managing 400+ boxes/mo on shared Outlook inbox + spreadsheets", "Fast MD sign-off"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $650 (credited) | Setup $3,000 | $1,450/mo",
-    },
-    # ── WESTERN EUROPE ──
     {
         "company_name": "Maasvlakte Independent Forwarding B.V.",
         "region": "Europe",
@@ -150,48 +108,10 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "740 TEU/mo",
         "decision_maker_name": "Head of Ocean Imports",
         "decision_maker_role": "Manager Ocean Freight Imports",
-        "linkedin_query": 'site:linkedin.com/in/ ("Manager Ocean Freight" OR "Operations Manager") "Rotterdam" "forwarding"',
         "website": "https://www.fenex.nl/",
         "whatsapp_number": "",
         "icp_reasons": ["Rotterdam barge/truck slot delays cause detention spikes", "Multi-carrier PDF arrival notices across 6 lines", "Mid-market FENEX member"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
     },
-    {
-        "company_name": "Scheldt Container Logistics NV",
-        "region": "Europe",
-        "country": "Belgium",
-        "port_hub": "Port of Antwerp-Bruges (BEANR)",
-        "category": "Customs Broker & Intermodal Forwarder",
-        "headcount_est": "48 employees",
-        "monthly_teu_est": "520 TEU/mo",
-        "decision_maker_name": "General Manager",
-        "decision_maker_role": "General Manager Operations",
-        "linkedin_query": 'site:linkedin.com/in/ ("Operations Manager" OR "Managing Director") "Antwerp" "sea freight" OR "customs"',
-        "website": "https://www.forwardbelgium.be/",
-        "whatsapp_number": "",
-        "icp_reasons": ["Antwerp terminal congestion & PIN-code release delays", "Manual email-to-Excel tracking", "Strong margins on automated detention alerts"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
-    },
-    {
-        "company_name": "Elbe Seefracht & Zollservice GmbH",
-        "region": "Europe",
-        "country": "Germany",
-        "port_hub": "Port of Hamburg (DEHAM)",
-        "category": "Independent Sea Freight Forwarder",
-        "headcount_est": "55 employees",
-        "monthly_teu_est": "590 TEU/mo",
-        "decision_maker_name": "Leiter Seefracht Import",
-        "decision_maker_role": "Head of Sea Freight Import",
-        "linkedin_query": 'site:linkedin.com/in/ ("Seefracht" OR "Ocean Import") "Hamburg" "Spedition"',
-        "website": "https://www.dslv.org/",
-        "whatsapp_number": "",
-        "icp_reasons": ["HHLA / Eurogate slot & customs inspection delays", "Strict demurrage SLAs with Mittelstand importers", "No dedicated IT team"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
-    },
-    # ── AUSTRALIA ──
     {
         "company_name": "Botany Bay Customs & Forwarding Pty Ltd",
         "region": "Australia",
@@ -200,33 +120,12 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "category": "IFCBAA Customs Broker & Forwarder",
         "headcount_est": "29 employees",
         "monthly_teu_est": "330 TEU/mo",
-        "decision_maker_name": "Director & Senior Customs Broker",
-        "decision_maker_role": "Managing Director",
-        "linkedin_query": 'site:linkedin.com/in/ ("Customs Broker" OR "Managing Director") "Sydney" "freight forwarding"',
+        "decision_maker_name": "Managing Director",
+        "decision_maker_role": "Director & Senior Customs Broker",
         "website": "https://www.ifcbaa.com/",
         "whatsapp_number": "",
-        "icp_reasons": ["Australia has 3-day free storage at Patrick/DP World terminals", "Biosecurity/BMSB fumigation holds cause massive storage bills", "High willingness to pay for automated alerts"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $650 (credited) | Setup $3,200 | $1,600/mo",
+        "icp_reasons": ["3-day free storage at Sydney/Melbourne terminals", "Biosecurity/BMSB holds cause steep storage bills", "Mid-market independent"],
     },
-    {
-        "company_name": "Yarra Intermodal & Ocean Services",
-        "region": "Australia",
-        "country": "Australia",
-        "port_hub": "Port of Melbourne (AUMEL)",
-        "category": "Freight Forwarder & Container Cartage",
-        "headcount_est": "44 employees",
-        "monthly_teu_est": "480 TEU/mo",
-        "decision_maker_name": "Operations Manager",
-        "decision_maker_role": "National Operations Manager",
-        "linkedin_query": 'site:linkedin.com/in/ ("Operations Manager" OR "Import Manager") "Melbourne" "freight" "customs"',
-        "website": "https://www.ifcbaa.com/",
-        "whatsapp_number": "",
-        "icp_reasons": ["Empty container park de-hire slots notoriously scarce in Melbourne", "Dual-clock detention tracking solves their biggest margin leak", "Mid-market independent"],
-        "tier": "Tier 1 (US/UK/EU/AU)",
-        "recommended_pricing": "Audit $750 (credited) | Setup $3,500 | $1,750/mo",
-    },
-    # ── GULF / GCC (UAE, SAUDI, OMAN) ──
     {
         "company_name": "Al Marjan Shipping & Clearing LLC",
         "region": "Gulf",
@@ -237,31 +136,10 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "780 TEU/mo",
         "decision_maker_name": "Operations Director",
         "decision_maker_role": "Director — Sea Freight & Clearing",
-        "linkedin_query": 'site:linkedin.com/in/ ("Operations Manager" OR "Managing Director") "Dubai" "freight forwarding" "Jebel Ali"',
         "website": "https://nafl.ae/",
-        "whatsapp_number": "+971500000000",
-        "icp_reasons": ["Jebel Ali hub: 100% WhatsApp-driven transport & clearing ops", "Fast re-export & GCC cross-border container turnarounds", "Direct MD outreach via WhatsApp + LinkedIn"],
-        "tier": "Tier 2 (Gulf / LATAM)",
-        "recommended_pricing": "Audit $450 (credited) | Setup $2,500 | $1,200/mo",
+        "whatsapp_number": "",
+        "icp_reasons": ["Jebel Ali hub: WhatsApp-driven clearing & transport ops", "Fast GCC container turnarounds", "Direct MD outreach"],
     },
-    {
-        "company_name": "Arabian Gulf Container Lines & Clearing",
-        "region": "Gulf",
-        "country": "Saudi Arabia",
-        "port_hub": "King Abdulaziz Port, Dammam (SADMM)",
-        "category": "Customs Clearance & Ocean Forwarder",
-        "headcount_est": "52 employees",
-        "monthly_teu_est": "610 TEU/mo",
-        "decision_maker_name": "Head of Imports",
-        "decision_maker_role": "General Manager — Logistics",
-        "linkedin_query": 'site:linkedin.com/in/ ("Logistics Manager" OR "General Manager") "Dammam" OR "Jeddah" "customs clearance"',
-        "website": "https://www.fiata.org/",
-        "whatsapp_number": "+966500000000",
-        "icp_reasons": ["FASAH / SABER customs clearance delays trigger steep port storage", "Heavy WhatsApp coordination with fleet drivers", "Mid-market Saudi operator"],
-        "tier": "Tier 2 (Gulf / LATAM)",
-        "recommended_pricing": "Audit $450 (credited) | Setup $2,500 | $1,100/mo",
-    },
-    # ── SOUTH AMERICA ──
     {
         "company_name": "Litoral Sul Despacho & Agenciamento Ltda",
         "region": "South America",
@@ -272,31 +150,10 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "monthly_teu_est": "540 TEU/mo",
         "decision_maker_name": "Diretor de Operações",
         "decision_maker_role": "Operations Director",
-        "linkedin_query": 'site:linkedin.com/in/ ("Diretor" OR "Gerente de Operações") "Santos" "comércio exterior" OR "freight"',
         "website": "https://www.alacat.org/",
-        "whatsapp_number": "+5513000000000",
-        "icp_reasons": ["Santos has among the highest carrier detention penalties in LATAM", "Ops run heavily on WhatsApp + PDF arrival notices", "Strong demand for automated LFD tracking"],
-        "tier": "Tier 2 (Gulf / LATAM)",
-        "recommended_pricing": "Audit $400 (credited) | Setup $2,000 | $950/mo",
+        "whatsapp_number": "",
+        "icp_reasons": ["High carrier detention penalties in Santos", "Ops run heavily on WhatsApp + PDF notices", "Mid-market independent"],
     },
-    {
-        "company_name": "Andes Pacific Cargo & Customs SAC",
-        "region": "South America",
-        "country": "Peru",
-        "port_hub": "Port of Callao (PECLL)",
-        "category": "Agencia de Carga & Aduanas",
-        "headcount_est": "33 employees",
-        "monthly_teu_est": "370 TEU/mo",
-        "decision_maker_name": "Gerente General",
-        "decision_maker_role": "General Manager",
-        "linkedin_query": 'site:linkedin.com/in/ ("Gerente General" OR "Gerente de Operaciones") "Callao" OR "Lima" "agencia de carga"',
-        "website": "https://www.alacat.org/",
-        "whatsapp_number": "+51900000000",
-        "icp_reasons": ["DP World / APM Callao terminal gate bottlenecks", "WhatsApp-first forwarder workflow", "Mid-sized agency without internal software team"],
-        "tier": "Tier 2 (Gulf / LATAM)",
-        "recommended_pricing": "Audit $350 (credited) | Setup $1,800 | $850/mo",
-    },
-    # ── INDIA (JNPT / MUNDRA / CHENNAI) ──
     {
         "company_name": "Konkan Maritime & CHA Services Pvt Ltd",
         "region": "India",
@@ -305,48 +162,11 @@ MARITIME_PROSPECT_POOL: list[dict[str, Any]] = [
         "category": "FFFAI Licensed CHA & Ocean Forwarder",
         "headcount_est": "58 employees",
         "monthly_teu_est": "650 TEU/mo",
-        "decision_maker_name": "Director — Import Operations",
+        "decision_maker_name": "Managing Director",
         "decision_maker_role": "Managing Director / CHA Partner",
-        "linkedin_query": 'site:linkedin.com/in/ ("Director" OR "Partner" OR "Import Manager") "Nhava Sheva" OR "JNPT" "freight" OR "CHA"',
         "website": "https://fffai.org/",
-        "whatsapp_number": "+919820000000",
-        "icp_reasons": ["JNPT CFS ground rent + shipping line detention slabs escalate rapidly", "100% WhatsApp + email CHA dispatch culture", "Mid-sized FFFAI member (58 staff)"],
-        "tier": "Tier 3 (India)",
-        "recommended_pricing": "Audit ₹20,000 (credited) | Setup ₹85,000 | ₹45,000/mo",
-    },
-    {
-        "company_name": "Kutch Port Clearing & Logistics Pvt Ltd",
-        "region": "India",
-        "country": "India",
-        "port_hub": "Mundra Port, Gujarat (INMUN)",
-        "category": "Licensed CHA & MTO Operator",
-        "headcount_est": "46 employees",
-        "monthly_teu_est": "510 TEU/mo",
-        "decision_maker_name": "Head of Port Operations",
-        "decision_maker_role": "Director — Port Clearance",
-        "linkedin_query": 'site:linkedin.com/in/ ("Director" OR "Operations Manager") "Mundra" "logistics" OR "customs"',
-        "website": "https://fffai.org/",
-        "whatsapp_number": "+919825000000",
-        "icp_reasons": ["India's largest private container port — massive rail/ICD detention pain", "Manual carrier DO & Arrival Notice tracking across WhatsApp", "Direct promoter access"],
-        "tier": "Tier 3 (India)",
-        "recommended_pricing": "Audit ₹20,000 (credited) | Setup ₹85,000 | ₹42,000/mo",
-    },
-    {
-        "company_name": "Coromandel Ocean Freight & Customs",
-        "region": "India",
-        "country": "India",
-        "port_hub": "Chennai / Kattupalli Port (INMAA)",
-        "category": "Independent Freight Forwarder & CHA",
-        "headcount_est": "35 employees",
-        "monthly_teu_est": "340 TEU/mo",
-        "decision_maker_name": "Managing Partner",
-        "decision_maker_role": "Managing Partner",
-        "linkedin_query": 'site:linkedin.com/in/ ("Managing Partner" OR "Director") "Chennai" "freight forwarding" "customs"',
-        "website": "https://fffai.org/",
-        "whatsapp_number": "+919840000000",
-        "icp_reasons": ["Chennai auto-parts & machinery imports face tight free days", "High carrier DO/Arrival Notice email volume", "Zero in-house dev team"],
-        "tier": "Tier 3 (India)",
-        "recommended_pricing": "Audit ₹18,000 (credited) | Setup ₹75,000 | ₹38,000/mo",
+        "whatsapp_number": "",
+        "icp_reasons": ["JNPT CFS ground rent + shipping line detention slabs", "WhatsApp + email CHA dispatch culture", "Mid-sized FFFAI member"],
     },
 ]
 
@@ -356,98 +176,185 @@ def _is_enterprise_giant(text: str) -> bool:
     return any(giant in low for giant in ENTERPRISE_BLACKLIST)
 
 
-def _score_icp(company_text: str, region: str) -> int:
-    score = 72
-    low = company_text.lower()
-    if any(k in low for k in ["customs", "cha", "broker", "nvocc", "drayage", "clearing"]):
-        score += 12
-    if any(k in low for k in ["reefer", "cold chain", "container", "port", "maritime"]):
-        score += 8
-    if region in {"US", "UK", "Europe", "Australia", "Gulf"}:
+def _is_decision_maker(role: str, snippet: str) -> bool:
+    blob = f"{role} {snippet}".lower()
+    return any(k in blob for k in DECISION_MAKER_KEYWORDS)
+
+
+def _clean_company_candidate(raw: str) -> str:
+    c = re.sub(r"\s*\|\s*.*$", "", raw).strip(" -–—|,.;:")
+    c = re.sub(r"\.{2,}$", "", c).strip()
+    if len(c) < 2 or len(c) > 65:
+        return ""
+    if c.lower() in {"linkedin", "united states", "united kingdom", "dubai", "india", "netherlands", "australia"}:
+        return ""
+    return c
+
+
+def _parse_linkedin_result(title: str, snippet: str, port_hub: str) -> tuple[str, str, str]:
+    """
+    Extracts (decision_maker_name, decision_maker_role, company_name) cleanly
+    from Google-indexed LinkedIn titles & snippets.
+    """
+    clean_title = re.sub(r"\s*[\|\-–]\s*LinkedIn.*$", "", title, flags=re.IGNORECASE).strip()
+    parts = [p.strip() for p in re.split(r"\s+[-–|]\s+", clean_title) if p.strip()]
+
+    dm_name = parts[0] if len(parts) >= 1 else "Operations Lead"
+    dm_name = re.sub(r",?\s*(?:LCB|CCS|MBA|PMP|MICS|FICS)\b", "", dm_name).strip()
+
+    role_part = parts[1] if len(parts) >= 2 else ""
+    company = ""
+
+    # Pattern 1: "Owner @ Rel Xpress" or "Agency Owner of WW Drayage at Cowan Intermodal Group"
+    at_match = re.search(r"\b(?:at|@)\s+([A-Z][A-Za-z0-9&\.,'\- ]{2,55})", role_part)
+    if at_match:
+        company = _clean_company_candidate(at_match.group(1))
+        role_part = role_part[: at_match.start()].strip(" ,-@")
+
+    # Pattern 2: Third title segment ("Name - Role - Company")
+    if not company and len(parts) >= 3:
+        cand = _clean_company_candidate(parts[2])
+        if cand and not any(w in cand.lower() for w in ["problem solving", "helping", "passionate", "specialist"]):
+            company = cand
+
+    # Pattern 3: Comma-separated role & company ("Founder & Manager, 2FF Logistics")
+    if not company and "," in role_part:
+        r_left, r_right = [x.strip() for x in role_part.split(",", 1)]
+        if any(k in r_left.lower() for k in DECISION_MAKER_KEYWORDS):
+            cand = _clean_company_candidate(r_right)
+            if cand:
+                company = cand
+                role_part = r_left
+
+    # Pattern 4: Snippet "Experience: <Company> ·" or "at <Company>"
+    if not company:
+        exp_m = re.search(r"(?:Experience|Current)\s*:\s*([A-Z][A-Za-z0-9&\.,'\- ]{2,50}?)(?:\s*[·•\|\n\.]|$)", snippet)
+        if exp_m:
+            company = _clean_company_candidate(exp_m.group(1))
+    if not company:
+        snip_at = re.search(r"\b(?:at|@)\s+([A-Z][A-Za-z0-9&\.,'\- ]{2,45}?)(?:\s*[·•\|\n,\.]|$)", snippet)
+        if snip_at:
+            company = _clean_company_candidate(snip_at.group(1))
+
+    if not role_part or len(role_part) < 3:
+        role_part = "Ocean Import / Operations Lead"
+    if not company:
+        company = f"{dm_name.split()[0]}'s Freight & Logistics Team"
+
+    return dm_name, role_part[:90], company[:65]
+
+
+def _score_icp(text_blob: str, region: str, has_real_company: bool) -> int:
+    score = 70
+    low = text_blob.lower()
+    if any(k in low for k in ["owner", "founder", "managing director", "president", "partner"]):
+        score += 10
+    if any(k in low for k in ["customs", "cha", "broker", "nvocc", "drayage", "clearing", "freight forward"]):
+        score += 10
+    if has_real_company:
         score += 5
+    if region in {"US", "UK", "Europe", "Australia", "Gulf"}:
+        score += 3
     return min(98, score)
 
 
-def _compose_outreach(company: str, port_hub: str, role: str, region: str) -> tuple[str, str, str]:
+def _compose_outreach(
+    dm_name: str,
+    dm_role: str,
+    company: str,
+    port_hub: str,
+    region: str,
+) -> tuple[str, str, str]:
+    first_name = dm_name.split()[0] if dm_name and not dm_name.lower().startswith(("import", "operations", "managing", "director", "head")) else ""
+    greeting = f"Hi {first_name}," if first_name else "Hi there,"
+    port_short = port_hub.split("(")[0].strip()
     demo_url = f"/?mode=demo&prospect={quote(company)}"
-    audit_hook = "a free 30-container historical demurrage & detention audit" if region in {"US", "UK", "Europe", "Australia"} else "a quick 7-day demurrage & detention leakage audit"
+
+    audit_offer = (
+        "a free 30-container historical demurrage & detention audit"
+        if region in {"US", "UK", "Europe", "Australia"}
+        else "a quick 7-day demurrage & detention leakage audit"
+    )
 
     linkedin_dm = (
-        f"Hi — noticed your team handles ocean import volume through {port_hub}. "
-        f"Most independent forwarders & brokers I speak with lose 2-3 hours/day pulling Last Free Days "
-        f"out of carrier Arrival Notice PDFs and chasing drayage/detention clocks on WhatsApp. "
-        f"We built a lightweight shield that reads carrier PDFs, validates ISO container IDs, and fires "
-        f"automated T-48h alerts + carrier dispute dossiers. Open to seeing a 2-min demo tailored for {company} "
-        f"or running {audit_hook}?"
+        f"{greeting} noticed your work as {dm_role} at {company} around {port_short}. "
+        f"Most independent forwarders & drayage teams we speak with lose hours every week pulling Last Free Days "
+        f"out of carrier Arrival Notice PDFs and chasing truckers before port penalties kick in. "
+        f"We built a lightweight tool that reads carrier PDFs, flags missing dates/ISO errors, chases drivers on WhatsApp, "
+        f"and drafts carrier dispute PDFs automatically. Open to {audit_offer} for {company}?"
     )
 
     whatsapp_msg = (
-        f"Hello {company} team — reaching out regarding your container import ops at {port_hub}. "
-        f"We automate carrier Arrival Notice PDF extraction, Last Free Day / Empty Return Detention tracking, "
-        f"and automated trucker alerts so zero containers slip into daily port penalties. "
-        f"Can I share a 90-second live demo customized for {company}?"
+        f"{greeting} reaching out regarding container import operations for {company} at {port_short}. "
+        f"We automate carrier Arrival Notice PDF reading, free-storage & empty-return alerts, and carrier dispute packets "
+        f"so zero boxes slip into daily port penalties. Can I send a 60-second demo tailored for {company}?"
     )
     return linkedin_dm, whatsapp_msg, demo_url
 
 
-async def _live_serper_discovery(regions: list[str], count: int = 15) -> list[dict[str, Any]]:
-    """
-    Cookie-free live LinkedIn profile discovery via Serper.dev Google Search API.
-    Runs ONLY when SERPER_API_KEY is set in environment variables.
-    """
+async def _live_serper_discovery(
+    regions: list[str],
+    count: int = 15,
+    exclude_urls: set[str] | None = None,
+) -> list[dict[str, Any]]:
     api_key = os.environ.get("SERPER_API_KEY", "").strip()
     if not api_key:
         return []
 
-    port_queries = [
-        ("US", "United States", "Port of NY/NJ (USNYC)", 'site:linkedin.com/in/ ("VP Operations" OR "Import Manager" OR "Owner") ("freight forwarder" OR "customs broker" OR "drayage") "New Jersey" OR "Savannah"'),
-        ("US", "United States", "Port of Houston (USHOU)", 'site:linkedin.com/in/ ("Operations Director" OR "Managing Director") ("NVOCC" OR "drayage" OR "ocean freight") "Houston"'),
-        ("UK", "United Kingdom", "Port of Felixstowe (GBFXT)", 'site:linkedin.com/in/ ("Operations Director" OR "Managing Director") ("freight forwarding" OR "customs clearance") "Felixstowe" OR "Southampton"'),
-        ("Europe", "Netherlands", "Port of Rotterdam (NLRTM)", 'site:linkedin.com/in/ ("Operations Manager" OR "Managing Director") ("sea freight" OR "forwarding") "Rotterdam" OR "Antwerp"'),
-        ("Australia", "Australia", "Port Botany / Melbourne (AUSYD)", 'site:linkedin.com/in/ ("Managing Director" OR "Customs Broker") ("freight forwarding" OR "customs") "Sydney" OR "Melbourne"'),
-        ("Gulf", "United Arab Emirates", "Jebel Ali Port (AEJEA)", 'site:linkedin.com/in/ ("Operations Manager" OR "Managing Director") ("freight forwarding" OR "clearing") "Dubai" OR "Jebel Ali"'),
-        ("South America", "Brazil", "Port of Santos (BRSSZ)", 'site:linkedin.com/in/ ("Diretor" OR "Gerente") ("despacho aduaneiro" OR "agenciamento" OR "freight") "Santos" OR "Callao"'),
-        ("India", "India", "Nhava Sheva / Mundra (INNSA)", 'site:linkedin.com/in/ ("Director" OR "Partner") ("freight forwarding" OR "customs broker" OR "CHA") "Mumbai" OR "Mundra"'),
+    seen_urls = set(exclude_urls or set())
+    selected_queries = [
+        q for q in LIVE_PORT_QUERIES
+        if not regions or "All" in regions or q[0] in regions
     ]
-    selected_queries = [q for q in port_queries if not regions or "All" in regions or q[0] in regions]
+    if not selected_queries:
+        selected_queries = LIVE_PORT_QUERIES
 
-    results: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
+    # Rotate starting query by day + existing count so every daily run explores fresh ports & pages
+    day_rot = (date.today().toordinal() + len(seen_urls)) % len(selected_queries)
+    rotated_queries = selected_queries[day_rot:] + selected_queries[:day_rot]
+    page_num = 1 + (len(seen_urls) // max(15, len(selected_queries) * 2)) % 5
+
+    # Distribute quota evenly across unique REGIONS (so 15 leads across "All" hits all 7 regions!)
+    unique_regions = sorted({q[0] for q in rotated_queries})
+    per_region_cap = max(2, math.ceil(count / max(1, len(unique_regions))))
+    region_counts: dict[str, int] = {}
     today_str = date.today().isoformat()
+    results: list[dict[str, Any]] = []
 
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        for region, country, port_hub, query in selected_queries:
+    async with httpx.AsyncClient(timeout=14.0) as client:
+        for region, country, port_hub, query in rotated_queries:
             if len(results) >= count:
                 break
+            if region_counts.get(region, 0) >= per_region_cap:
+                continue
             try:
                 resp = await client.post(
                     "https://google.serper.dev/search",
                     headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-                    json={"q": query, "num": 6},
+                    json={"q": query, "num": 10, "page": page_num},
                 )
                 if resp.status_code != 200:
                     continue
-                organic = resp.json().get("organic", [])
-                for item in organic:
-                    link = item.get("link", "")
-                    title = item.get("title", "")
-                    snippet = item.get("snippet", "")
+                for item in resp.json().get("organic", []):
+                    if region_counts.get(region, 0) >= per_region_cap or len(results) >= count:
+                        break
+                    link = (item.get("link") or "").split("?")[0].rstrip("/")
+                    title = item.get("title") or ""
+                    snippet = item.get("snippet") or ""
                     if "linkedin.com/in/" not in link or link in seen_urls:
                         continue
                     if _is_enterprise_giant(f"{title} {snippet}"):
                         continue
+
+                    dm_name, dm_role, company = _parse_linkedin_result(title, snippet, port_hub)
+                    if not _is_decision_maker(dm_role, snippet):
+                        continue
+
                     seen_urls.add(link)
-
-                    # Parse "Jane Doe - Operations Director - Acme Maritime | LinkedIn"
-                    clean_title = re.sub(r"\s*\|\s*LinkedIn.*$", "", title).strip()
-                    parts = [p.strip() for p in re.split(r"\s+[-–|]\s+", clean_title) if p.strip()]
-                    dm_name = parts[0] if len(parts) >= 1 else "Operations Lead"
-                    dm_role = parts[1] if len(parts) >= 2 else "Ocean Import Operations"
-                    company = parts[2] if len(parts) >= 3 else f"{port_hub.split('(')[0].strip()} Maritime Operator"
-
-                    icp_score = _score_icp(f"{title} {snippet}", region)
-                    li_dm, wa_msg, demo_url = _compose_outreach(company, port_hub, dm_role, region)
-                    lead_id = "LD-" + hashlib.md5(f"{today_str}:{link}".encode()).hexdigest()[:8].upper()
+                    has_real_co = not company.endswith("Freight & Logistics Team")
+                    icp_score = _score_icp(f"{dm_role} {company} {snippet}", region, has_real_co)
+                    li_dm, wa_msg, demo_url = _compose_outreach(dm_name, dm_role, company, port_hub, region)
+                    lead_id = "LD-" + hashlib.md5(link.encode()).hexdigest()[:10].upper()
 
                     results.append({
                         "id": lead_id,
@@ -457,13 +364,13 @@ async def _live_serper_discovery(regions: list[str], count: int = 15) -> list[di
                         "country": country,
                         "port_hub": port_hub,
                         "category": "Verified Mid-Market Maritime Operator",
-                        "headcount_est": "15-150 (Filtered non-enterprise)",
+                        "headcount_est": "15-150 est. (Non-Enterprise)",
                         "monthly_teu_est": "150-800 TEU/mo est.",
                         "icp_score": icp_score,
                         "icp_reasons": [
-                            "Discovered via cookie-free Google Search Index",
-                            f"Active decision-maker at {port_hub}",
-                            "Passed Tier-1 enterprise exclusion filter",
+                            f"Decision-maker verified via Google Index (p.{page_num})",
+                            f"Active operator around {port_hub}",
+                            "Passed Tier-1 giant exclusion filter",
                         ],
                         "decision_maker_name": dm_name,
                         "decision_maker_role": dm_role,
@@ -478,58 +385,116 @@ async def _live_serper_discovery(regions: list[str], count: int = 15) -> list[di
                         "status": "new",
                         "source_mode": "live_serper_google_index",
                     })
-                    if len(results) >= count:
-                        break
+                    region_counts[region] = region_counts.get(region, 0) + 1
             except Exception:
                 continue
 
     return results
 
 
-async def generate_daily_maritime_leads(regions: list[str] | None = None, count: int = 15) -> list[dict[str, Any]]:
+async def enrich_lead_contact(lead: dict[str, Any]) -> dict[str, Any]:
     """
-    Generates up to `count` (default 15) qualified maritime prospects for today.
-    Uses live Serper.dev Google-index discovery if SERPER_API_KEY is configured,
-    and seamlessly fills any remainder from the curated global port registry pool.
+    On-demand public website + WhatsApp/phone/email enrichment for a single lead.
+    Uses 1 Serper search for the company's public website, then ethically scans
+    the public homepage for wa.me links, phone numbers, and contact emails.
     """
+    api_key = os.environ.get("SERPER_API_KEY", "").strip()
+    company = lead.get("company_name", "")
+    country = lead.get("country", "")
+    if not api_key or not company:
+        return {"enriched": False, "message": "SERPER_API_KEY or company name missing."}
+
+    website = lead.get("website") or ""
+    phone = lead.get("whatsapp_number") or ""
+    email = lead.get("email") or ""
+
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        if not website:
+            r = await client.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+                json={"q": f'"{company}" {country} logistics OR freight OR drayage OR customs -site:linkedin.com -site:facebook.com', "num": 5},
+            )
+            if r.status_code == 200:
+                for item in r.json().get("organic", []):
+                    u = item.get("link") or ""
+                    if u.startswith("http") and not any(bad in u.lower() for bad in ["linkedin.com", "zoominfo", "dnb.com", "yelp.com", "yellowpages", "mapquest"]):
+                        website = u
+                        break
+
+        if website:
+            try:
+                page = await client.get(website)
+                if page.status_code == 200:
+                    html = page.text[:150_000]
+                    # 1. Direct WhatsApp link
+                    wa_m = re.search(r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=)(\+?\d{9,15})", html)
+                    if wa_m:
+                        phone = "+" + re.sub(r"\D", "", wa_m.group(1))
+                    # 2. tel: link or international phone pattern
+                    if not phone:
+                        tel_m = re.search(r'href=["\']tel:([+\d\-\s\(\)]{9,20})["\']', html, re.IGNORECASE)
+                        if tel_m:
+                            phone = tel_m.group(1).strip()
+                    if not phone:
+                        ph_m = re.search(r"(\+\d{1,3}[\s\-]?\(?\d{2,4}\)?[\s\-]?\d{3,4}[\s\-]?\d{3,4})", html)
+                        if ph_m:
+                            phone = ph_m.group(1).strip()
+                    # 3. Corporate email
+                    if not email:
+                        em_m = re.search(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b", html)
+                        if em_m and not any(skip in em_m.group(1).lower() for skip in ["example.com", "sentry", "wixpress", ".png", ".jpg"]):
+                            email = em_m.group(1).lower()
+            except Exception:
+                pass
+
+    digits = re.sub(r"\D", "", phone)
+    wa_msg = lead.get("outreach_whatsapp_msg") or ""
+    wa_link = f"https://wa.me/{digits}?text={quote(wa_msg)}" if len(digits) >= 9 else lead.get("whatsapp_link", "")
+
+    return {
+        "enriched": bool(website or phone or email),
+        "website": website,
+        "whatsapp_number": phone,
+        "whatsapp_link": wa_link,
+        "email": email,
+        "message": "Public website & contact details updated." if (website or phone or email) else "No public contact details found on company site.",
+    }
+
+
+async def generate_daily_maritime_leads(
+    regions: list[str] | None = None,
+    count: int = 15,
+    exclude_urls: set[str] | None = None,
+) -> list[dict[str, Any]]:
     today_str = date.today().isoformat()
     norm_regions = [r.strip() for r in (regions or []) if r.strip()]
 
-    leads = await _live_serper_discovery(norm_regions, count=count)
+    leads = await _live_serper_discovery(norm_regions, count=count, exclude_urls=exclude_urls)
     if len(leads) >= count:
         return leads[:count]
 
     pool = [
         p for p in MARITIME_PROSPECT_POOL
         if not norm_regions or "All" in norm_regions or p["region"] in norm_regions
-    ]
-    if not pool:
-        pool = MARITIME_PROSPECT_POOL
+    ] or MARITIME_PROSPECT_POOL
 
-    # Deterministic daily rotation so every day surfaces a fresh balanced mix
     day_offset = date.today().toordinal() % len(pool)
     rotated = pool[day_offset:] + pool[:day_offset]
-
     existing_names = {l["company_name"].lower() for l in leads}
+
     for item in rotated:
         if len(leads) >= count:
             break
         if item["company_name"].lower() in existing_names:
             continue
-
         li_dm, wa_msg, demo_url = _compose_outreach(
-            item["company_name"], item["port_hub"], item["decision_maker_role"], item["region"]
+            item["decision_maker_name"], item["decision_maker_role"], item["company_name"], item["port_hub"], item["region"]
         )
-        icp_score = _score_icp(f"{item['company_name']} {item['category']} {item['port_hub']}", item["region"])
-        # Direct cookie-free LinkedIn people search URL targeting the exact company + role
-        li_search_url = (
-            "https://www.linkedin.com/search/results/people/?keywords="
-            + quote(f"{item['decision_maker_role']} {item['port_hub'].split('(')[0].strip()} freight")
+        li_url = "https://www.linkedin.com/search/results/people/?keywords=" + quote(
+            f"{item['decision_maker_role']} {item['port_hub'].split('(')[0].strip()} freight"
         )
-        wa_digits = re.sub(r"\D", "", item.get("whatsapp_number") or "")
-        wa_link = f"https://wa.me/{wa_digits}?text={quote(wa_msg)}" if wa_digits else f"https://wa.me/?text={quote(wa_msg)}"
-        lead_id = "LD-" + hashlib.md5(f"{today_str}:{item['company_name']}".encode()).hexdigest()[:8].upper()
-
+        lead_id = "LD-" + hashlib.md5(f"{today_str}:{item['company_name']}".encode()).hexdigest()[:10].upper()
         leads.append({
             "id": lead_id,
             "batch_date": today_str,
@@ -540,13 +505,13 @@ async def generate_daily_maritime_leads(regions: list[str] | None = None, count:
             "category": item["category"],
             "headcount_est": item["headcount_est"],
             "monthly_teu_est": item["monthly_teu_est"],
-            "icp_score": icp_score,
+            "icp_score": _score_icp(f"{item['company_name']} {item['category']}", item["region"], True),
             "icp_reasons": item["icp_reasons"],
             "decision_maker_name": item["decision_maker_name"],
             "decision_maker_role": item["decision_maker_role"],
-            "linkedin_url": li_search_url,
-            "whatsapp_number": item.get("whatsapp_number") or "Find on company site",
-            "whatsapp_link": wa_link,
+            "linkedin_url": li_url,
+            "whatsapp_number": "",
+            "whatsapp_link": f"https://wa.me/?text={quote(wa_msg)}",
             "email": "",
             "website": item.get("website", ""),
             "outreach_linkedin_dm": li_dm,

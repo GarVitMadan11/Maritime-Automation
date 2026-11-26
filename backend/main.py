@@ -46,7 +46,7 @@ from backend.extractor import (
     validate_iso6346,
 )
 from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
-from backend.lead_engine import generate_daily_maritime_leads
+from backend.lead_engine import enrich_lead_contact, generate_daily_maritime_leads
 from backend.maritime_routing import build_routes_geojson
 from backend.tariffs import calculate_regional_tariff
 from backend.tracking_connector import fetch_live_container_status, get_tracking_provider_status
@@ -720,13 +720,54 @@ def list_leads(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     return {"leads": leads, "total": len(leads)}
 
 
+@app.get("/api/leads/export.csv")
+def export_leads_csv(workspace_id: str = Depends(get_workspace_id)) -> Response:
+    import csv
+    import io
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM leads WHERE workspace_id = ? AND status != 'archived' ORDER BY batch_date DESC, icp_score DESC",
+            (workspace_id,),
+        ).fetchall()
+    leads = [row_to_lead(r) for r in rows]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Batch Date", "Region", "Port Hub", "Company", "Decision Maker", "Role",
+        "ICP Score", "LinkedIn URL", "Phone / WhatsApp", "Email", "Website",
+        "Status", "LinkedIn DM", "WhatsApp Script",
+    ])
+    for l in leads:
+        writer.writerow([
+            l["batch_date"], l["region"], l["port_hub"], l["company_name"],
+            l["decision_maker_name"], l["decision_maker_role"], l["icp_score"],
+            l["linkedin_url"], l.get("whatsapp_number", ""), l.get("email", ""),
+            l.get("website", ""), l["status"], l["outreach_linkedin_dm"], l["outreach_whatsapp_msg"],
+        ])
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="pytan_maritime_leads.csv"'},
+    )
+
+
 @app.post("/api/leads/generate-daily")
 async def generate_daily_leads_endpoint(
     req: LeadGenerateRequest,
     workspace_id: str = Depends(get_workspace_id),
 ) -> dict[str, Any]:
     count = max(1, min(25, req.count))
-    generated = await generate_daily_maritime_leads(regions=req.regions, count=count)
+    with get_conn() as conn:
+        existing_urls = {
+            r[0] for r in conn.execute(
+                "SELECT linkedin_url FROM leads WHERE workspace_id = ?", (workspace_id,)
+            ).fetchall()
+            if r[0]
+        }
+    generated = await generate_daily_maritime_leads(
+        regions=req.regions, count=count, exclude_urls=existing_urls
+    )
     now = utc_now()
     with get_conn() as conn:
         for lead in generated:
@@ -754,11 +795,47 @@ async def generate_daily_leads_endpoint(
             lead["id"] = lead_id
     log_event(
         "LEADS_GENERATED",
-        f"Generated {len(generated)} cookie-free maritime prospects across {', '.join(req.regions)}",
+        f"Generated {len(generated)} fresh cookie-free maritime prospects across {', '.join(req.regions)}",
         metadata={"count": len(generated), "regions": req.regions},
         workspace_id=workspace_id,
     )
     return {"generated_count": len(generated), "leads": generated}
+
+
+@app.post("/api/leads/{lead_id}/enrich")
+async def enrich_lead_endpoint(
+    lead_id: str,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM leads WHERE id = ? AND workspace_id = ?", (lead_id, workspace_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Lead not found")
+        lead = row_to_lead(row)
+
+    enriched = await enrich_lead_contact(lead)
+    if enriched["enriched"]:
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE leads
+                SET website = ?, whatsapp_number = ?, whatsapp_link = ?, email = ?
+                WHERE id = ? AND workspace_id = ?
+                """,
+                (
+                    enriched["website"], enriched["whatsapp_number"],
+                    enriched["whatsapp_link"], enriched["email"],
+                    lead_id, workspace_id,
+                ),
+            )
+            updated = row_to_lead(
+                conn.execute("SELECT * FROM leads WHERE id = ? AND workspace_id = ?", (lead_id, workspace_id)).fetchone()
+            )
+        log_event("LEAD_ENRICHED", f"Enriched public contact info for {updated['company_name']}", entity_id=lead_id, workspace_id=workspace_id)
+        return {"enriched": True, "message": enriched["message"], "lead": updated}
+    return {"enriched": False, "message": enriched["message"], "lead": lead}
 
 
 @app.patch("/api/leads/{lead_id}/status")

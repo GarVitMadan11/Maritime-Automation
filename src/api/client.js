@@ -64,6 +64,8 @@ export const api = {
   getWhatsappChase: (id) =>
     request(`/api/shipments/${encodeURIComponent(id)}/whatsapp-chase`, { method: 'POST' }),
   getLeads: () => request('/api/leads'),
+  getLeadsExportCsvUrl: () => `${BASE}/api/leads/export.csv`,
+  enrichLead: (id) => request(`/api/leads/${encodeURIComponent(id)}/enrich`, { method: 'POST' }),
   generateDailyLeads: (regions = ['All'], count = 15) =>
     request('/api/leads/generate-daily', {
       method: 'POST',
