@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client.js'
 import {
   CarrierBrassBars,
@@ -7,12 +7,28 @@ import {
 } from './MaritimeGraphics.jsx'
 import { InteractiveNauticalMap } from './InteractiveNauticalMap.jsx'
 
-function fmtMoney(n) {
+function fmtUsd(n) {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
     maximumFractionDigits: 0,
   }).format(n || 0)
+}
+
+function fmtLocalRate(shipment) {
+  const t = shipment?.tariff_info
+  if (t && t.symbol && t.daily_rate_local) {
+    return `${t.symbol}${t.daily_rate_local}/day`
+  }
+  return `${fmtUsd(shipment?.daily_tariff_usd)}/day`
+}
+
+function statusLabel(st) {
+  if (st === 'clean') return 'On Track'
+  if (st === 'urgent') return 'Due Soon'
+  if (st === 'critical') return 'Urgent'
+  if (st === 'exception') return 'Needs Review'
+  return st
 }
 
 export function OperationsDeck({
@@ -24,7 +40,8 @@ export function OperationsDeck({
   onSelect,
   onUploadFile,
   onRunRealPdf,
-  onResolve,
+  onUpdateShipment,
+  onSyncTracking,
   onDelete,
   onOpenDispute,
   onOpenWhatsapp,
@@ -33,8 +50,22 @@ export function OperationsDeck({
 }) {
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [dragActive, setDragActive] = useState(false)
+  const [editContainer, setEditContainer] = useState('')
+  const [editDeadline, setEditDeadline] = useState('')
+  const [editCustoms, setEditCustoms] = useState('cleared')
+  const [editHold, setEditHold] = useState('released')
+  const [savingEdit, setSavingEdit] = useState(false)
+  const [trackingMsg, setTrackingMsg] = useState('')
   const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    if (!selected) return
+    setEditContainer(selected.container || '')
+    setEditDeadline(selected.deadline || '')
+    setEditCustoms(selected.customs_status || 'cleared')
+    setEditHold(selected.freight_hold || 'released')
+    setTrackingMsg('')
+  }, [selected])
 
   const filtered = shipments.filter((s) => {
     if (filter !== 'all' && s.status !== filter) return false
@@ -51,272 +82,199 @@ export function OperationsDeck({
     return true
   })
 
-  const activePorts = shipments.map((s) => s.pod || '')
+  const handleSaveFix = async (clearExceptions = false) => {
+    if (!selected) return
+    setSavingEdit(true)
+    try {
+      await onUpdateShipment(selected.id, {
+        container: editContainer,
+        deadline: editDeadline,
+        customs_status: editCustoms,
+        freight_hold: editHold,
+        clear_exceptions: clearExceptions,
+      })
+    } finally {
+      setSavingEdit(false)
+    }
+  }
 
-  const handleDrop = (e) => {
-    e.preventDefault()
-    setDragActive(false)
-    const file = e.dataTransfer.files?.[0]
-    if (file) onUploadFile(file)
+  const handleSyncLive = async () => {
+    if (!selected) return
+    setTrackingMsg('Checking live carrier status...')
+    const res = await onSyncTracking(selected.id)
+    setTrackingMsg(res?.message || 'Status checked.')
   }
 
   return (
-    <div>
-      {/* ── Top 3-Column Instrument Row (Reference-Inspired Layout) ── */}
-      <div className="bento-top">
-        {/* Left: Nautical Compliance Compass Dial */}
-        <section className="panel" aria-label="Fleet clearance telemetry">
-          <div className="panel-header">
-            <span className="panel-title">Port Readiness Index</span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--brass)' }}>
-              LIVE DB
-            </span>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* ── Row 1: 4 Clean, Plain-English Summary Cards ── */}
+      <div className="kpi-strip">
+        <div className="panel" style={{ padding: '14px 18px' }}>
+          <div className="panel-title">Active Containers</div>
+          <div className="mono" style={{ fontSize: 26, fontWeight: 600, marginTop: 6 }}>
+            {analytics.total_tracked ?? 0}
           </div>
-          <NauticalCompassGauge
-            score={analytics.compliance_score ?? 100}
-            label="COMPLIANCE RATE"
-            sublabel={`${analytics.exception_count ?? 0} exception(s) awaiting review`}
-          />
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 8,
-              marginTop: 12,
-              paddingTop: 12,
-              borderTop: '1px solid var(--border-subtle)',
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
-                Urgent LFD
-              </div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600, color: 'var(--brass-bright)' }}>
-                {analytics.urgent_count ?? 0}
-              </div>
-            </div>
-            <div>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
-                Cleared Boxes
-              </div>
-              <div className="mono" style={{ fontSize: 18, fontWeight: 600, color: 'var(--status-ok)' }}>
-                {analytics.clean_count ?? 0}
-              </div>
-            </div>
+          <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+            {analytics.clean_count ?? 0} on track
           </div>
-        </section>
+        </div>
 
-        {/* Center: Exposure KPIs + Carrier Brass Histogram + Vessel Blueprint */}
-        <section className="panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 14 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
-            <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: '12px 14px' }}>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
-                Protected Margin
-              </div>
-              <div className="mono" style={{ fontSize: 22, fontWeight: 600, color: 'var(--ink-primary)', marginTop: 4 }}>
-                {fmtMoney(analytics.protected_usd)}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--status-ok)', marginTop: 2 }}>
-                Cleared prior to LFD
-              </div>
-            </div>
-
-            <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: '12px 14px' }}>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
-                Active Risk Exposure
-              </div>
-              <div className="mono" style={{ fontSize: 22, fontWeight: 600, color: 'var(--status-alert)', marginTop: 4 }}>
-                {fmtMoney(analytics.at_risk_usd)}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
-                4-day demurrage forecast
-              </div>
-            </div>
-
-            <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: '12px 14px' }}>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
-                Tracked Units
-              </div>
-              <div className="mono" style={{ fontSize: 22, fontWeight: 600, color: 'var(--brass-bright)', marginTop: 4 }}>
-                {analytics.total_tracked ?? 0}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
-                ISO 6346 audited
-              </div>
-            </div>
+        <div className="panel" style={{ padding: '14px 18px' }}>
+          <div className="panel-title">Needs Review</div>
+          <div className="mono" style={{ fontSize: 26, fontWeight: 600, marginTop: 6, color: (analytics.exception_count ?? 0) > 0 ? 'var(--status-alert)' : 'var(--status-ok)' }}>
+            {analytics.exception_count ?? 0}
           </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'end' }}>
-            <div>
-              <div className="panel-title" style={{ marginBottom: 4 }}>Carrier Volume Split</div>
-              <CarrierBrassBars items={analytics.by_carrier || []} />
-            </div>
-            <div>
-              <div className="panel-title" style={{ marginBottom: 6 }}>Vessel Intake Profile</div>
-              <ContainerShipBlueprint />
-              <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 6 }}>
-                Multi-container PDF table extraction with automatic watermark-noise repair.
-              </div>
-            </div>
+          <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+            Missing date or ID check
           </div>
-        </section>
+        </div>
 
-        {/* Right: Global Shipping Corridor Map + Real PDF Document Intake */}
-        <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="panel-header" style={{ marginBottom: 0 }}>
-            <span className="panel-title">Live Ocean Corridors (MapLibre + OpenSeaMap)</span>
-            <span className="mono" style={{ fontSize: 10.5, color: 'var(--brass)' }}>SEAROUTE</span>
+        <div className="panel" style={{ padding: '14px 18px' }}>
+          <div className="panel-title">Due Soon (≤ 4 Days)</div>
+          <div className="mono" style={{ fontSize: 26, fontWeight: 600, marginTop: 6, color: 'var(--brass-bright)' }}>
+            {analytics.urgent_count ?? 0}
           </div>
-          <InteractiveNauticalMap
-            routesGeoJson={routesGeoJson}
-            selectedContainer={selected?.container}
-          />
-
-          {/* Live Upload Dropzone */}
-          <div
-            onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
-            onDragLeave={() => setDragActive(false)}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && fileInputRef.current?.click()}
-            style={{
-              border: `1px dashed ${dragActive ? 'var(--brass)' : 'var(--border-strong)'}`,
-              background: dragActive ? 'var(--brass-tint)' : 'var(--bg-inset)',
-              borderRadius: 'var(--radius-md)',
-              padding: '12px 14px',
-              cursor: 'pointer',
-              textAlign: 'center',
-            }}
-          >
-            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-primary)' }}>
-              {uploading ? 'Parsing carrier document...' : 'Drop Arrival Notice or Bill of Lading'}
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
-              Supports PDF, EML (with attachments), TXT — extracts 1-to-N containers
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.eml,.txt,.csv"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                if (e.target.files?.[0]) onUploadFile(e.target.files[0])
-                e.target.value = ''
-              }}
-            />
+          <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+            Prioritize truck pickup
           </div>
+        </div>
 
-          {/* 1-Click Test on Actual Downloaded Online Maritime PDFs */}
-          {realPdfs.length > 0 && (
-            <div>
-              <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase', letterSpacing: '0.07em', marginBottom: 6 }}>
-                Verify Against Real Online Carrier PDFs
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {realPdfs.map((name) => (
-                  <button
-                    key={name}
-                    type="button"
-                    className="btn-ghost"
-                    disabled={uploading}
-                    onClick={() => onRunRealPdf(name)}
-                    style={{ fontSize: 11, padding: '4px 8px' }}
-                  >
-                    <i className="ti ti-file-type-pdf" style={{ color: 'var(--brass)' }} aria-hidden="true" />
-                    {name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
+        <div className="panel" style={{ padding: '14px 18px' }}>
+          <div className="panel-title">At-Risk Port Fees</div>
+          <div className="mono" style={{ fontSize: 26, fontWeight: 600, marginTop: 6, color: 'var(--status-alert)' }}>
+            {fmtUsd(analytics.at_risk_usd)}
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--status-ok)', marginTop: 2 }}>
+            {fmtUsd(analytics.protected_usd)} avoided so far
+          </div>
+        </div>
       </div>
 
-      {/* Extraction Feedback Banner */}
+      {/* ── Row 2: Simple Action Bar (Upload + Test Real PDF + Export) ── */}
+      <section
+        className="panel"
+        style={{
+          padding: '12px 18px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <i className="ti ti-upload" aria-hidden="true" />
+            {uploading ? 'Reading Document...' : 'Upload Arrival Notice / B/L (PDF, Email)'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.eml,.txt,.csv"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.[0]) onUploadFile(e.target.files[0])
+              e.target.value = ''
+            }}
+          />
+
+          {realPdfs.length > 0 && (
+            <select
+              aria-label="Test with a real carrier PDF"
+              defaultValue=""
+              disabled={uploading}
+              onChange={(e) => {
+                if (e.target.value) {
+                  onRunRealPdf(e.target.value)
+                  e.target.value = ''
+                }
+              }}
+              style={{ fontSize: 12.5, padding: '7px 11px' }}
+            >
+              <option value="" disabled>Test with real carrier PDF...</option>
+              {realPdfs.map((name) => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <a href={api.getExportXlsxUrl()} className="btn-secondary" style={{ textDecoration: 'none' }}>
+            <i className="ti ti-file-spreadsheet" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
+            Export Excel
+          </a>
+          <a href={api.getExportCsvUrl()} className="btn-ghost" style={{ textDecoration: 'none' }}>
+            Export CSV
+          </a>
+        </div>
+      </section>
+
       {lastExtraction && (
         <div
           className="panel"
           style={{
-            marginBottom: 16,
-            padding: '12px 16px',
+            padding: '11px 16px',
             borderColor: 'var(--brass-border)',
             background: 'rgba(222,163,92,0.06)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 12,
+            fontSize: 12.5,
           }}
         >
-          <div style={{ fontSize: 12.5 }}>
-            <strong style={{ color: 'var(--brass-bright)' }}>Parsed {lastExtraction.filename}</strong>
-            {' — '}
-            {lastExtraction.page_count} page(s), {lastExtraction.containers_detected} container(s) detected | Vessel:{' '}
-            <span className="mono">{lastExtraction.vessel || 'Unresolved'}</span> | POD:{' '}
-            <span className="mono">{lastExtraction.pod || 'Unresolved'}</span> | LFD:{' '}
-            <span className="mono">{lastExtraction.free_time_deadline || 'Missing'}</span>{' '}
-            <span style={{ color: 'var(--ink-muted)' }}>({lastExtraction.deadline_source})</span>
-          </div>
+          <strong style={{ color: 'var(--brass-bright)' }}>Uploaded {lastExtraction.filename}:</strong>{' '}
+          Found <strong>{lastExtraction.containers_detected} container(s)</strong> · Ship:{' '}
+          <span className="mono">{lastExtraction.vessel || 'Not listed'}</span> · Port:{' '}
+          <span className="mono">{lastExtraction.pod || 'Not listed'}</span> · Free Storage Ends:{' '}
+          <span className="mono">{lastExtraction.free_time_deadline || 'Missing — please enter on right'}</span>
         </div>
       )}
 
-      {/* ── Bottom Row: Responsive Container Ledger + Selected Unit Inspector ── */}
+      {/* ── Row 3: Main 2-Column Workspace (Shipments List + Easy Container Editor) ── */}
       <div className="bento-bottom">
-        <section className="panel" aria-label="Active container ledger">
+        <section className="panel" aria-label="Active shipments table">
           <div className="panel-header" style={{ flexWrap: 'wrap' }}>
-            <div>
-              <span className="panel-title">Active Container Demurrage &amp; Detention Ledger</span>
-            </div>
+            <span className="panel-title">Active Shipments</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <input
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter container, vessel, port, MBL..."
-                aria-label="Filter containers"
-                style={{ width: 200 }}
+                placeholder="Search container, ship, port..."
+                aria-label="Search shipments"
+                style={{ width: 210 }}
               />
-              {['all', 'exception', 'critical', 'urgent', 'clean'].map((st) => (
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'exception', label: 'Needs Review' },
+                { id: 'critical', label: 'Urgent' },
+                { id: 'clean', label: 'On Track' },
+              ].map((f) => (
                 <button
-                  key={st}
+                  key={f.id}
                   type="button"
-                  onClick={() => setFilter(st)}
-                  className={filter === st ? 'btn-primary' : 'btn-ghost'}
-                  style={{ padding: '5px 10px', fontSize: 11, textTransform: 'uppercase' }}
+                  onClick={() => setFilter(f.id)}
+                  className={filter === f.id ? 'btn-primary' : 'btn-ghost'}
+                  style={{ padding: '5px 10px', fontSize: 11.5 }}
                 >
-                  {st}
+                  {f.label}
                 </button>
               ))}
-              <a
-                href={api.getExportXlsxUrl()}
-                className="btn-secondary"
-                style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11 }}
-              >
-                <i className="ti ti-file-spreadsheet" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
-                Excel
-              </a>
-              <a
-                href={api.getExportCsvUrl()}
-                className="btn-ghost"
-                style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11 }}
-              >
-                CSV
-              </a>
             </div>
           </div>
 
-          <div tabindex="0" role="region" aria-label="Container tracking ledger" className="table-wrapper">
+          <div tabindex="0" role="region" aria-label="Shipments table" className="table-wrapper">
             <table className="maritime-table">
               <thead>
                 <tr>
                   <th>Container</th>
-                  <th>Vessel / Carrier</th>
-                  <th>Port of Discharge</th>
-                  <th>Demurrage LFD</th>
-                  <th>Detention</th>
-                  <th>Rate / Day</th>
+                  <th>Ship &amp; Carrier</th>
+                  <th>Destination Port</th>
+                  <th>Free Storage Ends</th>
+                  <th>Daily Penalty</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -328,35 +286,35 @@ export function OperationsDeck({
                     onClick={() => onSelect(s)}
                   >
                     <td data-label="Container">
-                      <div className="mono" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>{s.container}</div>
-                      <div className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>{s.equipment_type || '40HC'} · {s.mbl || 'No MBL'}</div>
+                      <div className="mono" style={{ fontWeight: 600 }}>{s.container}</div>
+                      <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{s.equipment_type || '40HC'} · B/L {s.mbl || '—'}</div>
                     </td>
-                    <td data-label="Vessel">
+                    <td data-label="Ship & Carrier">
                       <div style={{ fontWeight: 500 }}>{s.vessel}</div>
                       <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{s.carrier}</div>
                     </td>
-                    <td data-label="POD">{s.pod}</td>
-                    <td data-label="Demurrage LFD" className="mono">
-                      <div>{s.deadline || 'MISSING'}</div>
-                      <div style={{ fontSize: 10.5, color: s.days_left !== null && s.days_left <= 2 ? 'var(--status-alert)' : 'var(--ink-muted)' }}>
-                        {s.days_left === null ? 'Unverified' : s.days_left < 0 ? `${Math.abs(s.days_left)}d overdue` : `${s.days_left}d left`}
+                    <td data-label="Destination Port">{s.pod}</td>
+                    <td data-label="Free Storage Ends" className="mono">
+                      <div>{s.deadline || 'Missing'}</div>
+                      <div style={{ fontSize: 11, color: s.days_left !== null && s.days_left <= 2 ? 'var(--status-alert)' : 'var(--ink-muted)' }}>
+                        {s.days_left === null ? 'Action needed' : s.days_left < 0 ? `${Math.abs(s.days_left)}d overdue` : `${s.days_left}d left`}
                       </div>
                     </td>
-                    <td data-label="Detention" className="mono" style={{ color: 'var(--ink-secondary)' }}>
-                      {s.detention_days_left}d empty
-                    </td>
-                    <td data-label="Rate" className="mono">
-                      {fmtMoney(s.daily_tariff_usd)}
+                    <td data-label="Daily Penalty" className="mono">
+                      <div>{fmtLocalRate(s)}</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+                        {s.tariff_info?.region_label || 'Standard'}
+                      </div>
                     </td>
                     <td data-label="Status">
-                      <span className={`badge badge-${s.status}`}>{s.status}</span>
+                      <span className={`badge badge-${s.status}`}>{statusLabel(s.status)}</span>
                     </td>
                   </tr>
                 ))}
                 {filtered.length === 0 && (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 28, color: 'var(--ink-muted)' }}>
-                      No container records match the current filter.
+                    <td colSpan={6} style={{ textAlign: 'center', padding: 28, color: 'var(--ink-muted)' }}>
+                      No containers match your filter.
                     </td>
                   </tr>
                 )}
@@ -365,96 +323,164 @@ export function OperationsDeck({
           </div>
         </section>
 
-        {/* Right: Container Detail & Autonomous Execution Inspector */}
-        <aside className="panel" aria-label="Container inspection drawer" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {/* Right: Plain-English Human-in-the-Loop Container Inspector & Editor */}
+        <aside className="panel" aria-label="Container details and quick actions" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="panel-header" style={{ marginBottom: 0 }}>
-            <span className="panel-title">Unit Inspection &amp; Actions</span>
-            {selected && <span className={`badge badge-${selected.status}`}>{selected.status}</span>}
+            <span className="panel-title">Container Details &amp; Quick Fix</span>
+            {selected && <span className={`badge badge-${selected.status}`}>{statusLabel(selected.status)}</span>}
           </div>
 
           {!selected ? (
-            <div style={{ color: 'var(--ink-muted)', fontSize: 12.5, padding: '24px 0' }}>
-              Select any container row from the ledger to inspect ISO 6346 validation, dual-clock exposure, WhatsApp drayage dispatch, or generate a carrier dispute dossier.
+            <div style={{ color: 'var(--ink-muted)', fontSize: 13, padding: '20px 0' }}>
+              Click any container on the left to review details, fix missing dates, message the driver on WhatsApp, or download a carrier dispute PDF.
             </div>
           ) : (
             <>
-              <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: 14 }}>
-                <div className="mono" style={{ fontSize: 18, fontWeight: 600, color: 'var(--brass-bright)' }}>
-                  {selected.container}
+              <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', padding: 13 }}>
+                <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  {selected.vessel} · <strong>{selected.carrier}</strong>
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
-                  {selected.vessel} {selected.voyage ? `· Voy ${selected.voyage}` : ''} · {selected.carrier}
+                <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+                  {selected.pol || 'Origin'} → {selected.pod}
                 </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12, fontSize: 12 }}>
-                  <div>
-                    <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>POL / POD</div>
-                    <div>{selected.pol || '—'} → {selected.pod}</div>
+                {selected.tariff_info?.slab_summary && (
+                  <div style={{ fontSize: 11, color: 'var(--brass)', marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border-subtle)' }}>
+                    <strong>{selected.tariff_info.region_label} Rates:</strong> {selected.tariff_info.slab_summary}
                   </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>MBL / HBL</div>
-                    <div className="mono">{selected.mbl || '—'} / {selected.hbl || '—'}</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>Demurrage LFD</div>
-                    <div className="mono">{selected.deadline || 'MISSING'}</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: 'var(--ink-muted)', textTransform: 'uppercase' }}>Daily Tariff</div>
-                    <div className="mono">{fmtMoney(selected.daily_tariff_usd)}/day ({selected.equipment_type})</div>
-                  </div>
-                </div>
+                )}
               </div>
 
               {selected.failures?.length > 0 && (
-                <div style={{ background: 'var(--status-alert-bg)', border: '1px solid rgba(207,110,92,0.3)', borderRadius: 'var(--radius-md)', padding: 12 }}>
-                  <div style={{ fontSize: 10.5, fontWeight: 600, textTransform: 'uppercase', color: 'var(--status-alert)', marginBottom: 6 }}>
-                    Compliance Gate Findings ({selected.failures.length})
+                <div style={{ background: 'var(--status-alert-bg)', border: '1px solid rgba(207,110,92,0.3)', borderRadius: 'var(--radius-md)', padding: 11 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--status-alert)', marginBottom: 4 }}>
+                    Needs Human Verification ({selected.failures.length})
                   </div>
-                  <ul style={{ paddingLeft: 16, fontSize: 12, color: 'var(--ink-primary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    {selected.failures.map((f, i) => (
-                      <li key={i}>{f}</li>
-                    ))}
+                  <ul style={{ paddingLeft: 16, fontSize: 12, color: 'var(--ink-primary)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    {selected.failures.map((f, i) => <li key={i}>{f}</li>)}
                   </ul>
                 </div>
               )}
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {selected.status === 'exception' && (
-                  <button type="button" className="btn-primary" onClick={() => onResolve(selected.id)} style={{ justifyContent: 'center' }}>
-                    <i className="ti ti-check" aria-hidden="true" />
-                    Approve &amp; Clear Exception Gate
-                  </button>
+              {/* Inline Human-in-the-Loop Fix Form */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                  Container Number
+                  <input
+                    type="text"
+                    className="mono"
+                    value={editContainer}
+                    onChange={(e) => setEditContainer(e.target.value)}
+                  />
+                </label>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                  Free Storage Ends (Last Free Day)
+                  <input
+                    type="date"
+                    className="mono"
+                    value={editDeadline}
+                    onChange={(e) => setEditDeadline(e.target.value)}
+                  />
+                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                    Customs
+                    <select value={editCustoms} onChange={(e) => setEditCustoms(e.target.value)}>
+                      <option value="cleared">Cleared</option>
+                      <option value="cbp_hold">Customs Hold</option>
+                      <option value="exam_pending">Inspection</option>
+                    </select>
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                    Carrier Release
+                    <select value={editHold} onChange={(e) => setEditHold(e.target.value)}>
+                      <option value="released">Released (DO Ready)</option>
+                      <option value="review_required">Payment / Hold</option>
+                    </select>
+                  </label>
+                </div>
+
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={savingEdit}
+                  onClick={() => handleSaveFix(selected.status === 'exception')}
+                  style={{ justifyContent: 'center' }}
+                >
+                  <i className="ti ti-check" aria-hidden="true" />
+                  {savingEdit ? 'Saving...' : 'Save Changes & Recalculate'}
+                </button>
+              </div>
+
+              {/* Operational Actions */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
+                <button type="button" className="btn-secondary" onClick={handleSyncLive} style={{ justifyContent: 'center' }}>
+                  <i className="ti ti-radar" style={{ color: 'var(--brass)' }} aria-hidden="true" />
+                  Sync Live Port Status
+                </button>
+                {trackingMsg && (
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', padding: '6px 8px', background: 'var(--bg-inset)', borderRadius: 'var(--radius-sm)' }}>
+                    {trackingMsg}
+                  </div>
                 )}
 
                 <button type="button" className="btn-secondary" onClick={() => onOpenWhatsapp(selected.id)} style={{ justifyContent: 'center' }}>
                   <i className="ti ti-brand-whatsapp" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
-                  Draft WhatsApp Drayage Alert
+                  Message Driver / Broker on WhatsApp
                 </button>
 
-                <button type="button" className="btn-secondary" onClick={() => onOpenDispute(selected.id)} style={{ justifyContent: 'center' }}>
-                  <i className="ti ti-file-certificate" style={{ color: 'var(--brass)' }} aria-hidden="true" />
-                  Preview FMC / Carrier Dispute Notice
-                </button>
-
-                <a
-                  href={api.getDisputePdfUrl(selected.id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-secondary"
-                  style={{ justifyContent: 'center', textDecoration: 'none' }}
-                >
-                  <i className="ti ti-download" style={{ color: 'var(--brass-bright)' }} aria-hidden="true" />
-                  Download Formal Dispute PDF Dossier
-                </a>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 7 }}>
+                  <button type="button" className="btn-ghost" onClick={() => onOpenDispute(selected.id)} style={{ justifyContent: 'center' }}>
+                    Preview Dispute
+                  </button>
+                  <a
+                    href={api.getDisputePdfUrl(selected.id)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-secondary"
+                    style={{ justifyContent: 'center', textDecoration: 'none' }}
+                  >
+                    Dispute PDF
+                  </a>
+                </div>
 
                 <button type="button" className="btn-ghost" onClick={() => onDelete(selected.id)} style={{ justifyContent: 'center', color: 'var(--status-alert)' }}>
-                  Archive Record
+                  Remove Container
                 </button>
               </div>
             </>
           )}
         </aside>
+      </div>
+
+      {/* ── Row 4: Secondary Visual Insights Below the Fold (Zero Top Clutter) ── */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 16 }}>
+        <section className="panel">
+          <div className="panel-header">
+            <span className="panel-title">Live Ocean Shipping Routes</span>
+            <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>Click any brass route for nautical miles</span>
+          </div>
+          <InteractiveNauticalMap
+            routesGeoJson={routesGeoJson}
+            selectedContainer={selected?.container}
+          />
+        </section>
+
+        <section className="panel" style={{ display: 'grid', gridTemplateColumns: '185px 1fr', gap: 16, alignItems: 'center' }}>
+          <NauticalCompassGauge
+            score={analytics.compliance_score ?? 100}
+            label="ON-TIME RATE"
+            sublabel={`${analytics.exception_count ?? 0} awaiting review`}
+          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div>
+              <div className="panel-title" style={{ marginBottom: 4 }}>Containers by Shipping Line</div>
+              <CarrierBrassBars items={analytics.by_carrier || []} />
+            </div>
+            <ContainerShipBlueprint />
+          </div>
+        </section>
       </div>
     </div>
   )

@@ -41,11 +41,15 @@ from backend.exporters import export_shipments_csv, export_shipments_xlsx
 from backend.extractor import (
     build_dispute_packet,
     build_whatsapp_chase_payload,
+    days_remaining,
     extract_maritime_document,
+    validate_iso6346,
 )
 from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
 from backend.lead_engine import generate_daily_maritime_leads
 from backend.maritime_routing import build_routes_geojson
+from backend.tariffs import calculate_regional_tariff
+from backend.tracking_connector import fetch_live_container_status, get_tracking_provider_status
 
 load_dotenv()
 
@@ -67,6 +71,16 @@ class LeadGenerateRequest(BaseModel):
 
 class LeadStatusUpdate(BaseModel):
     status: str
+
+
+class ShipmentPatch(BaseModel):
+    container: str | None = None
+    deadline: str | None = None
+    pod: str | None = None
+    equipment_type: str | None = None
+    customs_status: str | None = None
+    freight_hold: str | None = None
+    clear_exceptions: bool = False
 
 
 def _seed_initial_shipments_if_empty(workspace_id: str = "default") -> None:
@@ -355,8 +369,17 @@ def health(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
         "serper_live_enabled": bool(os.environ.get("SERPER_API_KEY")),
         "linkedin_cookies_used": False,
         "inbox": get_inbox_config_status(),
+        "tracking": get_tracking_provider_status(),
         "real_test_pdfs": real_pdfs,
     }
+
+
+def _enrich_shipment(s: dict[str, Any]) -> dict[str, Any]:
+    d_left = days_remaining(s.get("deadline"))
+    overdue = abs(d_left) if (d_left is not None and d_left < 0) else 0
+    s["days_left"] = d_left
+    s["tariff_info"] = calculate_regional_tariff(s.get("pod"), s.get("equipment_type"), days_overdue=overdue)
+    return s
 
 
 @app.get("/api/shipments")
@@ -365,7 +388,7 @@ def list_shipments(workspace_id: str = Depends(get_workspace_id)) -> dict[str, A
         rows = conn.execute(
             "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC", (workspace_id,)
         ).fetchall()
-    shipments = [row_to_shipment(r) for r in rows]
+    shipments = [_enrich_shipment(row_to_shipment(r)) for r in rows]
     return {"workspace_id": workspace_id, "shipments": shipments, "analytics": _compute_analytics(shipments)}
 
 
@@ -442,6 +465,91 @@ def test_real_pdf(filename: str, workspace_id: str = Depends(get_workspace_id)) 
         workspace_id=workspace_id,
     )
     return {"extraction": extracted, "saved_records": saved}
+
+
+@app.patch("/api/shipments/{shipment_id}")
+def patch_shipment(
+    shipment_id: str,
+    body: ShipmentPatch,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Shipment not found")
+        cur = row_to_shipment(row)
+
+        new_container = (body.container or cur["container"]).strip().upper()
+        new_deadline = body.deadline if body.deadline is not None else cur.get("deadline")
+        if new_deadline == "":
+            new_deadline = None
+        new_pod = (body.pod or cur["pod"]).strip()
+        new_eq = (body.equipment_type or cur.get("equipment_type") or "40HC").strip().upper()
+        new_customs = body.customs_status or cur.get("customs_status") or "cleared"
+        new_hold = body.freight_hold or cur.get("freight_hold") or "released"
+
+        failures: list[str] = []
+        iso = validate_iso6346(new_container)
+        if not iso["valid"] and not body.clear_exceptions:
+            failures.append(iso["reason"])
+        if not new_deadline and not body.clear_exceptions:
+            failures.append("Free storage end date is missing")
+
+        d_left = days_remaining(new_deadline)
+        overdue = abs(d_left) if (d_left is not None and d_left < 0) else 0
+        tariff = calculate_regional_tariff(new_pod, new_eq, days_overdue=overdue)
+
+        if failures:
+            new_status = "exception"
+        elif d_left is not None and d_left <= 2:
+            new_status = "critical"
+        elif d_left is not None and d_left <= 4:
+            new_status = "urgent"
+        else:
+            new_status = "clean"
+
+        conn.execute(
+            """
+            UPDATE shipments
+            SET container = ?, deadline = ?, deadline_source = 'operator_verified',
+                pod = ?, equipment_type = ?, days_left = ?, daily_tariff_usd = ?,
+                accrued_exposure_usd = ?, customs_status = ?, freight_hold = ?,
+                status = ?, accuracy = ?, failures_json = ?
+            WHERE id = ? AND workspace_id = ?
+            """,
+            (
+                new_container, new_deadline, new_pod, new_eq, d_left,
+                tariff["daily_rate_usd"], tariff["accrued_usd"], new_customs, new_hold,
+                new_status, 100 if not failures else 65, json.dumps(failures),
+                shipment_id, workspace_id,
+            ),
+        )
+        updated = _enrich_shipment(
+            row_to_shipment(
+                conn.execute("SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)).fetchone()
+            )
+        )
+    log_event("OPERATOR_UPDATED", f"Operator updated {updated['container']} (LFD: {updated['deadline'] or 'none'})", entity_id=shipment_id, workspace_id=workspace_id)
+    return {"shipment": updated}
+
+
+@app.post("/api/shipments/{shipment_id}/sync-tracking")
+async def sync_container_tracking(
+    shipment_id: str,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM shipments WHERE id = ? AND workspace_id = ?", (shipment_id, workspace_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Shipment not found")
+        shipment = row_to_shipment(row)
+    result = await fetch_live_container_status(shipment["container"], shipment.get("carrier"))
+    log_event("TRACKING_SYNC", f"Checked live tracking for {shipment['container']} ({result['provider']})", entity_id=shipment_id, workspace_id=workspace_id)
+    return result
 
 
 @app.patch("/api/shipments/{shipment_id}/resolve")

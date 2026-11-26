@@ -123,3 +123,16 @@ def test_api_health_and_daily_15_lead_generation():
         inbox_resp = c.post("/api/inbox/sync")
         assert inbox_resp.status_code == 200
         assert inbox_resp.json()["status"] in {"not_configured", "synced"}
+
+        # Verify regional tariff slabs + HITL inline edit + live tracking connector
+        s0 = shipments[0]
+        assert s0.get("tariff_info", {}).get("currency") in {"USD", "AED", "GBP", "EUR", "AUD"}
+        patched = c.patch(
+            f"/api/shipments/{s0['id']}",
+            json={"deadline": "2026-12-20", "customs_status": "cleared", "freight_hold": "released"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["shipment"]["deadline"] == "2026-12-20"
+        track = c.post(f"/api/shipments/{s0['id']}/sync-tracking")
+        assert track.status_code == 200
+        assert "provider" in track.json()

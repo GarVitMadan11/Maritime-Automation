@@ -6,9 +6,9 @@ import { LeadCommandCenter } from './components/LeadCommandCenter.jsx'
 import { PricingAndSystem } from './components/PricingAndSystem.jsx'
 
 const NAV_ITEMS = [
-  { id: 'ops', label: 'Operations Deck', icon: 'ti-compass' },
-  { id: 'leads', label: 'Daily Lead Engine', icon: 'ti-radar-2' },
-  { id: 'commercial', label: 'Pricing & System', icon: 'ti-chart-bar' },
+  { id: 'ops', label: 'Shipments', icon: 'ti-ship' },
+  { id: 'leads', label: 'Daily Leads', icon: 'ti-users' },
+  { id: 'commercial', label: 'Audits & Tools', icon: 'ti-file-analytics' },
 ]
 
 export default function App() {
@@ -123,6 +123,17 @@ export default function App() {
     await refreshAll()
   }
 
+  const handleUpdateShipment = async (id, patch) => {
+    await api.updateShipment(id, patch)
+    await refreshAll()
+  }
+
+  const handleSyncTracking = async (id) => {
+    const res = await api.syncTracking(id)
+    await refreshAll()
+    return res
+  }
+
   const handleDelete = async (id) => {
     await api.deleteShipment(id)
     setSelected(null)
@@ -189,22 +200,27 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Left Architectural Icon Rail (Reference Design Pattern) */}
+      {/* Left Labeled Navigation Sidebar */}
       <nav className="left-rail" aria-label="Primary workspace">
-        <div className="rail-brand" title="pyTan Maritime">
-          <VesselCrestMark size={22} />
+        <div className="rail-brand">
+          <div className="rail-brand-mark">
+            <VesselCrestMark size={20} />
+          </div>
+          <div>
+            <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.2 }}>pyTan Maritime</div>
+            <div style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>Port Fee Shield</div>
+          </div>
         </div>
         {NAV_ITEMS.map((item) => (
           <button
             key={item.id}
             type="button"
             className="rail-btn"
-            aria-label={item.label}
             aria-current={tab === item.id ? 'page' : undefined}
-            title={item.label}
             onClick={() => setTab(item.id)}
           >
-            <i className={`ti ${item.icon}`} style={{ fontSize: 20 }} aria-hidden="true" />
+            <i className={`ti ${item.icon}`} style={{ fontSize: 18 }} aria-hidden="true" />
+            <span>{item.label}</span>
           </button>
         ))}
       </nav>
@@ -268,7 +284,8 @@ export default function App() {
               onSelect={setSelected}
               onUploadFile={handleUploadFile}
               onRunRealPdf={handleRunRealPdf}
-              onResolve={handleResolve}
+              onUpdateShipment={handleUpdateShipment}
+              onSyncTracking={handleSyncTracking}
               onDelete={handleDelete}
               onOpenDispute={handleOpenDispute}
               onOpenWhatsapp={handleOpenWhatsapp}

@@ -49,6 +49,14 @@ export const api = {
     request(`/api/shipments/test-real-pdf/${encodeURIComponent(filename)}`, { method: 'POST' }),
   resolveShipment: (id) =>
     request(`/api/shipments/${encodeURIComponent(id)}/resolve`, { method: 'PATCH' }),
+  updateShipment: (id, patch) =>
+    request(`/api/shipments/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  syncTracking: (id) =>
+    request(`/api/shipments/${encodeURIComponent(id)}/sync-tracking`, { method: 'POST' }),
   deleteShipment: (id) =>
     request(`/api/shipments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getDisputePacket: (id) =>

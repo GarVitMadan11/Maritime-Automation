@@ -67,7 +67,7 @@ html, body, #root {
 /* ── Shell Layout ── */
 .app-shell {
   display: grid;
-  grid-template-columns: 68px 1fr;
+  grid-template-columns: 204px 1fr;
   height: 100dvh;
   overflow: hidden;
   background: var(--bg-canvas);
@@ -78,35 +78,47 @@ html, body, #root {
   border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  align-items: center;
-  padding: 16px 0;
-  gap: 8px;
+  padding: 18px 12px;
+  gap: 6px;
   z-index: 20;
 }
 
 .rail-brand {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 16px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.rail-brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
   background: var(--brass-tint);
   border: 1px solid var(--brass-border);
   display: grid;
   place-items: center;
   color: var(--brass);
-  margin-bottom: 14px;
+  flex-shrink: 0;
 }
 
 .rail-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: var(--radius-md);
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   border: 1px solid transparent;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
   cursor: pointer;
-  position: relative;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
@@ -119,17 +131,20 @@ html, body, #root {
   background: var(--brass-tint);
   color: var(--brass-bright);
   border-color: var(--brass-border);
+  font-weight: 600;
 }
 
-.rail-btn[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  left: -12px;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--brass);
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 960px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 
 .workspace-col {

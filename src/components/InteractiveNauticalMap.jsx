@@ -9,7 +9,10 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
   const containerRef = useRef(null)
   const mapRef = useRef(null)
+  const latestGeoJsonRef = useRef(routesGeoJson)
   const [activeRouteInfo, setActiveRouteInfo] = useState(null)
+
+  latestGeoJsonRef.current = routesGeoJson
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return
@@ -20,9 +23,9 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
       style: {
         version: 8,
         sources: {
-          cartoDark: {
+          esriDark: {
             type: 'raster',
-            tiles: ['https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png'],
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'],
             tileSize: 256,
           },
           openSeaMap: {
@@ -35,18 +38,18 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
           {
             id: 'base-dark',
             type: 'raster',
-            source: 'cartoDark',
-            paint: { 'raster-saturation': -0.8, 'raster-brightness-max': 0.72, 'raster-contrast': 0.15 },
+            source: 'esriDark',
+            paint: { 'raster-saturation': -0.6, 'raster-brightness-max': 0.85, 'raster-contrast': 0.12 },
           },
           {
             id: 'nautical-seamarks',
             type: 'raster',
             source: 'openSeaMap',
-            paint: { 'raster-opacity': 0.6 },
+            paint: { 'raster-opacity': 0.55 },
           },
         ],
       },
-      center: [24, 24],
+      center: [24, 22],
       zoom: 1.35,
     })
 
@@ -55,7 +58,7 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
     map.on('load', () => {
       map.addSource('maritime-routes', {
         type: 'geojson',
-        data: routesGeoJson || { type: 'FeatureCollection', features: [] },
+        data: latestGeoJsonRef.current || { type: 'FeatureCollection', features: [] },
       })
 
       map.addLayer({
@@ -73,8 +76,8 @@ export function InteractiveNauticalMap({ routesGeoJson, selectedContainer }) {
             'urgent', '#ecc082',
             '#dea35c',
           ],
-          'line-width': 2.2,
-          'line-opacity': 0.85,
+          'line-width': 2.6,
+          'line-opacity': 0.92,
         },
       })
 

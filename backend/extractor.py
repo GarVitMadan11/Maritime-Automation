@@ -15,6 +15,8 @@ from typing import Any
 
 import pdfplumber
 
+from backend.tariffs import calculate_regional_tariff
+
 # ISO 6346 letter-to-numeric table (omits 11, 22, 33)
 ISO_LETTER_VALUES: dict[str, int] = {
     "A": 10, "B": 12, "C": 13, "D": 14, "E": 15, "F": 16, "G": 17, "H": 18, "I": 19,
@@ -384,14 +386,7 @@ def _extract_bl_numbers(text: str, tables: list[list[list[str | None]]]) -> tupl
 
 
 def tariff_rate_usd(equipment_type: str, pod: str | None) -> int:
-    eq = (equipment_type or "40HC").upper()
-    base = 420 if "RF" in eq else (185 if eq.startswith("20") else 245)
-    pod_u = (pod or "").upper()
-    if any(k in pod_u for k in ["NEW YORK", "SAVANNAH", "LOS ANGELES", "LONG BEACH", "HOUSTON", "BALTIMORE", "NORFOLK"]):
-        return int(base * 1.15)
-    if any(k in pod_u for k in ["NHAVA", "JNPT", "MUNDRA", "CHENNAI", "INDIA"]):
-        return int(base * 0.55)
-    return base
+    return calculate_regional_tariff(pod, equipment_type, days_overdue=0)["daily_rate_usd"]
 
 
 def extract_maritime_document(
@@ -458,8 +453,10 @@ def extract_maritime_document(
 
         dl = dates["free_time_deadline"]
         d_left = days_remaining(dl)
-        rate = tariff_rate_usd(c["equipment_type"], pod)
-        accrued = abs(d_left) * rate if (d_left is not None and d_left < 0) else 0
+        overdue_days = abs(d_left) if (d_left is not None and d_left < 0) else 0
+        tariff = calculate_regional_tariff(pod, c["equipment_type"], days_overdue=overdue_days)
+        rate = tariff["daily_rate_usd"]
+        accrued = tariff["accrued_usd"]
 
         if failures:
             status = "exception"
