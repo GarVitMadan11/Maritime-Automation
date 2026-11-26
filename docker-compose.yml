@@ -1,0 +1,18 @@
+services:
+  pytan-maritime:
+    build: .
+    container_name: pytan-maritime-app
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=8000
+      - PYTAN_DATA_DIR=/app/data
+    volumes:
+      - pytan_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  pytan_data:

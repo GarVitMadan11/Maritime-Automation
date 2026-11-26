@@ -30,3 +30,12 @@ Thumbs.db
 
 # Local Netlify folder
 .netlify
+
+# Python & Local Runtime
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+.env
+

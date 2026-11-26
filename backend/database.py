@@ -1,0 +1,133 @@
+"""
+pyTan Maritime Operations — Persistence Layer (SQLite / PostgreSQL-ready)
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+DATA_DIR = Path(os.environ.get("PYTAN_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "pytan_maritime.db"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS shipments (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                vessel TEXT NOT NULL,
+                voyage TEXT,
+                container TEXT NOT NULL,
+                equipment_type TEXT DEFAULT '40HC',
+                seal_no TEXT,
+                carrier TEXT NOT NULL,
+                mbl TEXT,
+                hbl TEXT,
+                pol TEXT,
+                pod TEXT NOT NULL,
+                terminal TEXT,
+                eta TEXT,
+                deadline TEXT,
+                deadline_source TEXT DEFAULT 'explicit',
+                free_days INTEGER DEFAULT 5,
+                days_left INTEGER,
+                detention_days_left INTEGER DEFAULT 7,
+                daily_tariff_usd INTEGER DEFAULT 245,
+                accrued_exposure_usd INTEGER DEFAULT 0,
+                customs_status TEXT DEFAULT 'cleared',
+                freight_hold TEXT DEFAULT 'released',
+                status TEXT NOT NULL,
+                accuracy INTEGER DEFAULT 100,
+                failures_json TEXT DEFAULT '[]',
+                source_file TEXT,
+                raw_excerpt TEXT,
+                whatsapp_chased_at TEXT,
+                dispute_generated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS leads (
+                id TEXT PRIMARY KEY,
+                batch_date TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                company_name TEXT NOT NULL,
+                region TEXT NOT NULL,
+                country TEXT NOT NULL,
+                port_hub TEXT NOT NULL,
+                category TEXT NOT NULL,
+                headcount_est TEXT NOT NULL,
+                monthly_teu_est TEXT NOT NULL,
+                icp_score INTEGER NOT NULL,
+                icp_reasons_json TEXT DEFAULT '[]',
+                decision_maker_name TEXT NOT NULL,
+                decision_maker_role TEXT NOT NULL,
+                linkedin_url TEXT NOT NULL,
+                whatsapp_number TEXT,
+                whatsapp_link TEXT,
+                email TEXT,
+                website TEXT,
+                outreach_linkedin_dm TEXT NOT NULL,
+                outreach_whatsapp_msg TEXT NOT NULL,
+                demo_url TEXT NOT NULL,
+                status TEXT DEFAULT 'new',
+                source_mode TEXT DEFAULT 'registry'
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                entity_id TEXT,
+                summary TEXT NOT NULL,
+                metadata_json TEXT DEFAULT '{}'
+            );
+            """
+        )
+
+
+def log_event(event_type: str, summary: str, entity_id: str | None = None, metadata: dict[str, Any] | None = None) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO audit_events (timestamp, event_type, entity_id, summary, metadata_json) VALUES (?, ?, ?, ?, ?)",
+            (utc_now(), event_type, entity_id, summary, json.dumps(metadata or {})),
+        )
+
+
+def row_to_shipment(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["failures"] = json.loads(d.pop("failures_json", "[]") or "[]")
+    return d
+
+
+def row_to_lead(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["icp_reasons"] = json.loads(d.pop("icp_reasons_json", "[]") or "[]")
+    return d
+
+
+def row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
+    return d

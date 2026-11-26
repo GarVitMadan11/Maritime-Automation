@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: pytan-maritime-shield
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTAN_DATA_DIR
+        value: /tmp/pytan_data
+      - key: SERPER_API_KEY
+        sync: false

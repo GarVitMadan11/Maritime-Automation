@@ -1,412 +1,327 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
-import { TEST_SAFE_FIXTURES, DEMO_FIXTURES, DEMO_EMAILS, getInitialRecords } from './data/fixtures.js'
-import { normalizeRecord, calculateDashboardStats } from './utils/schema.js'
-import { LandingPage }           from './pages/LandingPage.jsx'
-import { Dashboard }            from './pages/Dashboard.jsx'
-import { Logs }                 from './pages/Logs.jsx'
-import { Health }               from './pages/Health.jsx'
-import { DemoCta }              from './components/DemoCta.jsx'
-import { ModeControlToolbar }   from './components/ModeControlToolbar.jsx'
-import { useReplayFeed }        from './hooks/useReplayFeed.js'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api } from './api/client.js'
+import { VesselCrestMark } from './components/MaritimeGraphics.jsx'
+import { OperationsDeck } from './components/OperationsDeck.jsx'
+import { LeadCommandCenter } from './components/LeadCommandCenter.jsx'
+import { PricingAndSystem } from './components/PricingAndSystem.jsx'
 
-const NAV = [
-  { id: 'landing',   label: 'Product Overview',   icon: 'ti-home' },
-  { id: 'dashboard', label: 'Dashboard & Tool',   icon: 'ti-layout-dashboard' },
-  { id: 'logs',      label: 'Audit Log',          icon: 'ti-file-description' },
-  { id: 'health',    label: 'System Diagnostics', icon: 'ti-activity-heartbeat' },
+const NAV_ITEMS = [
+  { id: 'ops', label: 'Operations Deck', icon: 'ti-compass' },
+  { id: 'leads', label: 'Daily Lead Engine', icon: 'ti-radar-2' },
+  { id: 'commercial', label: 'Pricing & System', icon: 'ti-chart-bar' },
 ]
 
-// ── Urgency Ticker ──────────────────────────────────────────────────────────
-function UrgencyTicker() {
-  const now         = new Date()
-  const dayOfMonth  = now.getDate()
-  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
-  const mtdBase     = Math.round((1_800_000_000 / 12) * (dayOfMonth / daysInMonth))
+export default function App() {
+  const [tab, setTab] = useState('ops')
+  const [prospectName, setProspectName] = useState('')
+  const [shipments, setShipments] = useState([])
+  const [analytics, setAnalytics] = useState({})
+  const [leads, setLeads] = useState([])
+  const [auditEvents, setAuditEvents] = useState([])
+  const [health, setHealth] = useState(null)
+  const [selected, setSelected] = useState(null)
+  const [uploading, setUploading] = useState(false)
+  const [generatingLeads, setGeneratingLeads] = useState(false)
+  const [lastExtraction, setLastExtraction] = useState(null)
+  const [modalContent, setModalContent] = useState(null)
+  const [errorMsg, setErrorMsg] = useState(null)
 
-  const [amount, setAmount] = useState(mtdBase)
+  const dialogRef = useRef(null)
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setAmount(prev => prev + Math.floor(Math.random() * 2600 + 1200))
-    }, 3000)
-    return () => clearInterval(timer)
+  const refreshAll = useCallback(async () => {
+    try {
+      const [sRes, lRes, hRes, aRes] = await Promise.all([
+        api.getShipments(),
+        api.getLeads(),
+        api.getHealth(),
+        api.getAuditLogs(),
+      ])
+      setShipments(sRes.shipments || [])
+      setAnalytics(sRes.analytics || {})
+      setLeads(lRes.leads || [])
+      setHealth(hRes)
+      setAuditEvents(aRes.events || [])
+      setSelected((prev) =>
+        prev ? (sRes.shipments || []).find((x) => x.id === prev.id) || null : (sRes.shipments?.[0] || null)
+      )
+      setErrorMsg(null)
+    } catch (err) {
+      setErrorMsg(`Backend unreachable: ${err.message}`)
+    }
   }, [])
 
-  const formatted = new Intl.NumberFormat('en-US', {
-    style: 'currency', currency: 'USD', maximumFractionDigits: 0,
-  }).format(amount)
-
-  return (
-    <div style={{
-      display: 'flex', alignItems: 'center', gap: 6,
-      padding: '4px 12px',
-      background: 'rgba(251,191,36,0.06)',
-      border: '1px solid rgba(251,191,36,0.15)',
-      borderRadius: 'var(--radius-full)',
-    }}>
-      <i className="ti ti-alert-triangle" style={{ fontSize: 11, color: 'var(--color-warning)', flexShrink: 0 }} />
-      <span style={{ fontSize: 10, color: 'var(--on-surface-muted)', letterSpacing: '0.04em', textTransform: 'uppercase', fontWeight: 500, whiteSpace: 'nowrap' }}>
-        US shippers paid&nbsp;
-        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-warning)', fontWeight: 700 }}>
-          {formatted}
-        </span>
-        &nbsp;in avoidable demurrage this month
-      </span>
-    </div>
-  )
-}
-
-// ── Prospect Name Badge ─────────────────────────────────────────────────────
-function ProspectBadge({ clientName, onChange }) {
-  const [editing, setEditing] = useState(false)
-  const inputRef = useRef(null)
-
-  const handleClick = () => {
-    setEditing(true)
-    setTimeout(() => inputRef.current?.focus(), 10)
-  }
-
-  const handleBlur = () => setEditing(false)
-
-  if (editing) {
-    return (
-      <input
-        ref={inputRef}
-        type="text"
-        value={clientName}
-        onChange={e => onChange(e.target.value)}
-        onBlur={handleBlur}
-        placeholder="Type prospect name…"
-        style={{
-          fontSize: 11, fontWeight: 600,
-          background: 'rgba(0,245,255,0.06)',
-          border: '1px solid var(--primary-dim)',
-          borderRadius: 'var(--radius-full)',
-          padding: '3px 12px', color: 'var(--primary)',
-          outline: 'none', minWidth: 160, maxWidth: 220,
-          letterSpacing: '0.02em',
-        }}
-      />
-    )
-  }
-
-  if (clientName) {
-    return (
-      <button
-        onClick={handleClick}
-        title="Click to edit prospect name"
-        style={{
-          display: 'flex', alignItems: 'center', gap: 6,
-          fontSize: 11, fontWeight: 700, letterSpacing: '0.04em',
-          padding: '3px 12px', borderRadius: 'var(--radius-full)',
-          background: 'rgba(251,191,36,0.10)', color: 'var(--color-warning)',
-          border: '1px solid rgba(251,191,36,0.25)',
-          cursor: 'pointer', textTransform: 'uppercase',
-          transition: 'background 0.15s',
-        }}
-      >
-        <span style={{
-          width: 6, height: 6, borderRadius: '50%',
-          background: 'var(--color-warning)',
-          animation: 'dot-blink 2s ease infinite',
-          display: 'inline-block',
-        }} />
-        Prospect: {clientName}
-        <i className="ti ti-edit" style={{ fontSize: 10, opacity: 0.7 }} />
-      </button>
-    )
-  }
-
-  return (
-    <button
-      onClick={handleClick}
-      title="Personalize this demo"
-      style={{
-        display: 'flex', alignItems: 'center', gap: 5,
-        fontSize: 11, color: 'var(--on-surface-muted)',
-        background: 'transparent', border: '1px dashed var(--outline-variant)',
-        borderRadius: 'var(--radius-full)', padding: '3px 12px',
-        cursor: 'pointer', letterSpacing: '0.02em',
-      }}
-    >
-      <i className="ti ti-user-plus" style={{ fontSize: 11 }} />
-      Enter prospect name
-    </button>
-  )
-}
-
-// ── Root App ────────────────────────────────────────────────────────────────
-export default function App() {
-  const [page, setPage]               = useState('landing') // Default landing page FIRST!
-  const [mode, setMode]               = useState('test') // 'test' | 'demo'
-  const [records, setRecords]         = useState([])
-  const [clientName, setClientName]   = useState('')
-  const [pipelineEmails, setPipelineEmails] = useState([])
-  const [isReplaying, setIsReplaying] = useState(false)
-
-  // Initialize mode from URL params or default to test-safe mode
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    const urlMode = params.get('mode') === 'demo' ? 'demo' : 'test'
-    setMode(urlMode)
-    setRecords(getInitialRecords(urlMode))
-    if (urlMode === 'demo') {
-      setPipelineEmails(DEMO_EMAILS)
-    }
-  }, [])
+    const p = params.get('prospect')
+    if (p) setProspectName(p)
+    refreshAll()
+  }, [refreshAll])
 
-  // Auto-replay feed hook
-  const { currentStream } = useReplayFeed(isReplaying)
-
-  // When auto-replay streams a record, add it to state
+  // Fallback for browsers without <dialog closedby="any"> support (modern-web-guidance)
   useEffect(() => {
-    if (isReplaying && currentStream) {
-      const normalized = normalizeRecord(currentStream)
-      setRecords(prev => [normalized, ...prev])
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if ('closedBy' in HTMLDialogElement.prototype) return
+    const handleBackdrop = (event) => {
+      if (event.target !== dialog) return
+      const rect = dialog.getBoundingClientRect()
+      const inside =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width
+      if (!inside) dialog.close()
     }
-  }, [isReplaying, currentStream])
-
-  // Derive dashboard statistics dynamically
-  const stats = calculateDashboardStats(records)
-
-  const handleIngest = useCallback((rawRec) => {
-    const normalized = normalizeRecord(rawRec)
-    setRecords(prev => [normalized, ...prev.filter(r => r.id !== normalized.id)])
+    dialog.addEventListener('click', handleBackdrop)
+    return () => dialog.removeEventListener('click', handleBackdrop)
   }, [])
 
-  const handleTestScenario = useCallback((scenario) => {
-    let testRaw
-    if (scenario === 'clean') {
-      testRaw = {
-        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
-        ts: new Date().toISOString(),
-        vessel: 'MSC MAYA',
-        container: 'MSCU1234566',
-        pod: 'New York (USNYC)',
-        deadline: new Date(Date.now() + 86400000 * 5).toISOString().split('T')[0],
-        carrier: 'MSC',
+  const openModal = (content) => {
+    setModalContent(content)
+    requestAnimationFrame(() => {
+      if (dialogRef.current && !dialogRef.current.open) {
+        dialogRef.current.showModal()
       }
-    } else if (scenario === 'urgent') {
-      testRaw = {
-        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
-        ts: new Date().toISOString(),
-        vessel: 'MAERSK ELBA',
-        container: 'MAEU9871234',
-        pod: 'Savannah (USSAV)',
-        deadline: new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0],
-        carrier: 'MAERSK',
-      }
-    } else {
-      testRaw = {
-        id: `MDP-TEST-${Date.now().toString().slice(-6)}`,
-        ts: new Date().toISOString(),
-        vessel: 'EVER EXCEL',
-        container: 'BADID999',
-        pod: 'Baltimore (USBAL)',
-        deadline: null,
-        carrier: 'EVERGREEN',
-        failures: [
-          "container_id: 'BADID999' fails ISO 6346 checksum validation",
-          "free_time_deadline: missing — CRITICAL: demurrage penalty exposure unknown"
-        ]
-      }
-    }
-    handleIngest(testRaw)
-    setPage('dashboard')
-  }, [handleIngest])
-
-  const handleResolve = useCallback((id) => {
-    setRecords(prev => prev.map(r => {
-      if (r.id === id) {
-        return normalizeRecord({
-          ...r,
-          status: 'clean',
-          accuracy: 100,
-          failures: [],
-        })
-      }
-      return r
-    }))
-  }, [])
-
-  const handleDismiss = useCallback((id) => {
-    setRecords(prev => prev.filter(r => r.id !== id))
-  }, [])
-
-  const handleSwitchMode = (newMode) => {
-    setMode(newMode)
-    setRecords(getInitialRecords(newMode))
-    setPipelineEmails(newMode === 'demo' ? DEMO_EMAILS : [])
-    
-    // Update URL query without page reload
-    const url = new URL(window.location.href)
-    url.searchParams.set('mode', newMode)
-    window.history.replaceState({}, '', url)
+    })
   }
 
-  const handleResetSession = () => {
-    localStorage.removeItem('ddz_usage_count')
-    setRecords(getInitialRecords(mode))
-    setPipelineEmails(mode === 'demo' ? DEMO_EMAILS : [])
-    setIsReplaying(false)
+  const handleUploadFile = async (file) => {
+    setUploading(true)
+    try {
+      const res = await api.uploadDocument(file)
+      setLastExtraction(res.extraction)
+      await refreshAll()
+      if (res.saved_records?.[0]) setSelected(res.saved_records[0])
+    } catch (err) {
+      setErrorMsg(err.message)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleRunRealPdf = async (filename) => {
+    setUploading(true)
+    try {
+      const res = await api.testRealPdf(filename)
+      setLastExtraction(res.extraction)
+      await refreshAll()
+      if (res.saved_records?.[0]) setSelected(res.saved_records[0])
+    } catch (err) {
+      setErrorMsg(err.message)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleResolve = async (id) => {
+    await api.resolveShipment(id)
+    await refreshAll()
+  }
+
+  const handleDelete = async (id) => {
+    await api.deleteShipment(id)
+    setSelected(null)
+    await refreshAll()
+  }
+
+  const handleOpenDispute = async (id) => {
+    const packet = await api.getDisputePacket(id)
+    openModal({
+      title: `Carrier Dispute Packet — ${packet.container}`,
+      subtitle: packet.subject,
+      body: packet.body,
+      actionUrl: `mailto:?subject=${encodeURIComponent(packet.subject)}&body=${encodeURIComponent(packet.body)}`,
+      actionLabel: 'Open in Email Client',
+    })
+    await refreshAll()
+  }
+
+  const handleOpenWhatsapp = async (id) => {
+    const payload = await api.getWhatsappChase(id)
+    openModal({
+      title: `WhatsApp Drayage Dispatch — ${payload.container}`,
+      subtitle: 'Ready to send directly to trucker or Customs House Agent',
+      body: payload.message,
+      actionUrl: payload.whatsapp_url,
+      actionLabel: 'Send via WhatsApp',
+    })
+    await refreshAll()
+  }
+
+  const handleGenerateDailyLeads = async (regions, count) => {
+    setGeneratingLeads(true)
+    try {
+      await api.generateDailyLeads(regions, count)
+      await refreshAll()
+    } catch (err) {
+      setErrorMsg(err.message)
+    } finally {
+      setGeneratingLeads(false)
+    }
+  }
+
+  const handleUpdateLeadStatus = async (id, status) => {
+    await api.updateLeadStatus(id, status)
+    await refreshAll()
   }
 
   return (
-    <div style={{
-      display: 'flex', flexDirection: 'column',
-      height: '100vh', overflow: 'hidden',
-      background: 'var(--surface)',
-      fontFamily: 'var(--font-sans)',
-    }}>
-      {/* ── Mode Control Toolbar ── */}
-      <ModeControlToolbar
-        mode={mode}
-        onSwitchMode={handleSwitchMode}
-        onResetSession={handleResetSession}
-        isReplaying={isReplaying}
-        onToggleReplay={() => setIsReplaying(!isReplaying)}
-        recordCount={records.length}
-      />
-
-      {/* ── Top Header ── */}
-      <header style={{
-        flexShrink: 0,
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        padding: '0 16px',
-        background: 'var(--surface-container-low)',
-        borderBottom: '1px solid var(--outline-dim)',
-        gap: 12, flexWrap: 'wrap',
-        minHeight: 52,
-      }}>
-        {/* Logo */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+    <div className="app-shell">
+      {/* Left Architectural Icon Rail (Reference Design Pattern) */}
+      <nav className="left-rail" aria-label="Primary workspace">
+        <div className="rail-brand" title="pyTan Maritime">
+          <VesselCrestMark size={22} />
+        </div>
+        {NAV_ITEMS.map((item) => (
           <button
-            onClick={() => setPage('landing')}
-            style={{ display: 'flex', alignItems: 'center', gap: 10, background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+            key={item.id}
+            type="button"
+            className="rail-btn"
+            aria-label={item.label}
+            aria-current={tab === item.id ? 'page' : undefined}
+            title={item.label}
+            onClick={() => setTab(item.id)}
           >
-            <i className="ti ti-anchor" style={{ fontSize: 18, color: 'var(--primary)' }} />
-            <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--on-surface)', letterSpacing: '-0.01em' }}>
-              pyTan
-            </span>
-            <span style={{ fontSize: 12, color: 'var(--on-surface-muted)', fontWeight: 400 }}>
-              / Demurrage Shield
-            </span>
+            <i className={`ti ${item.icon}`} style={{ fontSize: 20 }} aria-hidden="true" />
           </button>
-        </div>
-
-        {/* Urgency Ticker */}
-        <div style={{ flex: 1, display: 'flex', justifyContent: 'center', minWidth: 0, overflow: 'hidden' }}>
-          <UrgencyTicker />
-        </div>
-
-        {/* Right — Page Switcher CTA & Prospect Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
-          {page === 'landing' ? (
-            <button
-              onClick={() => setPage('dashboard')}
-              style={{
-                fontSize: 12, fontWeight: 700, padding: '5px 14px',
-                borderRadius: 'var(--radius-full)', background: 'var(--primary)',
-                color: 'var(--on-primary)', border: 'none', cursor: 'pointer',
-                letterSpacing: '0.02em', display: 'flex', alignItems: 'center', gap: 6,
-                boxShadow: '0 0 12px var(--primary-glow)'
-              }}
-            >
-              Open Tool &amp; Dashboard →
-            </button>
-          ) : (
-            <button
-              onClick={() => setPage('landing')}
-              style={{
-                fontSize: 11, fontWeight: 600, padding: '4px 12px',
-                borderRadius: 'var(--radius-full)', background: 'var(--surface-container-high)',
-                color: 'var(--on-surface-muted)', border: '1px solid var(--outline-dim)', cursor: 'pointer',
-                display: 'flex', alignItems: 'center', gap: 6
-              }}
-            >
-              ← Product Overview
-            </button>
-          )}
-
-          <ProspectBadge clientName={clientName} onChange={setClientName} />
-        </div>
-      </header>
-
-      {/* ── Main Content ── */}
-      <main style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-        {page === 'landing' && (
-          <LandingPage
-            onLaunchDashboard={() => setPage('dashboard')}
-            onSwitchMode={handleSwitchMode}
-            mode={mode}
-            onTestScenario={handleTestScenario}
-          />
-        )}
-        {page === 'dashboard' && (
-          <Dashboard
-            records={records}
-            stats={stats}
-            clientName={clientName}
-            onIngest={handleIngest}
-            onResolve={handleResolve}
-            onDismiss={handleDismiss}
-            pipelineEmails={pipelineEmails}
-            mode={mode}
-          />
-        )}
-        {page === 'logs'   && (
-          <Logs
-            records={records}
-            onLoadDemo={() => handleSwitchMode('demo')}
-            onSimulateIngest={() => handleTestScenario('clean')}
-          />
-        )}
-        {page === 'health' && <Health records={records} mode={mode} />}
-      </main>
-
-      {/* ── Bottom Navigation ── */}
-      <nav style={{
-        height: 60, flexShrink: 0,
-        display: 'flex', alignItems: 'stretch',
-        background: 'var(--surface-container-low)',
-        borderTop: '1px solid var(--outline-dim)',
-      }}>
-        {NAV.map(tab => {
-          const active = page === tab.id
-          return (
-            <button
-              key={tab.id}
-              onClick={() => setPage(tab.id)}
-              style={{
-                flex: 1, display: 'flex', flexDirection: 'column',
-                alignItems: 'center', justifyContent: 'center', gap: 4,
-                background: 'transparent', border: 'none',
-                cursor: 'pointer', position: 'relative',
-                transition: 'background 0.15s',
-                borderTop: active ? '2px solid var(--primary)' : '2px solid transparent',
-              }}
-              onMouseEnter={e => { if (!active) e.currentTarget.style.background = 'var(--surface-container)' }}
-              onMouseLeave={e => { if (!active) e.currentTarget.style.background = 'transparent' }}
-            >
-              <i className={`ti ${tab.icon}`} style={{
-                fontSize: 20,
-                color: active ? 'var(--primary)' : 'var(--on-surface-muted)',
-                transition: 'color 0.15s',
-              }} />
-              <span style={{
-                fontSize: 10, fontWeight: active ? 600 : 400,
-                color: active ? 'var(--primary)' : 'var(--on-surface-muted)',
-                letterSpacing: '0.02em', transition: 'color 0.15s',
-              }}>
-                {tab.label}
-              </span>
-            </button>
-          )
-        })}
+        ))}
       </nav>
 
-      {/* Sales CTA Modal */}
-      <DemoCta />
+      {/* Main Workspace Column */}
+      <div className="workspace-col">
+        <header className="topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 600, letterSpacing: '-0.01em', color: 'var(--ink-primary)' }}>
+                pyTan Maritime <span style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>/ Demurrage &amp; Detention Bridge</span>
+              </div>
+            </div>
+            {prospectName && (
+              <span className="badge badge-urgent">Tailored View: {prospectName}</span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <input
+              type="text"
+              value={prospectName}
+              onChange={(e) => setProspectName(e.target.value)}
+              placeholder="Personalize for client..."
+              aria-label="Personalize view for client"
+              style={{ width: 185, fontSize: 12, padding: '5px 10px' }}
+            />
+            <button type="button" className="btn-secondary" onClick={refreshAll} style={{ padding: '6px 11px', fontSize: 12 }}>
+              <i className="ti ti-refresh" aria-hidden="true" />
+              Sync
+            </button>
+          </div>
+        </header>
+
+        <main className="main-scroll">
+          {errorMsg && (
+            <div className="panel" style={{ marginBottom: 14, borderColor: 'rgba(207,110,92,0.4)', color: 'var(--status-alert)', fontSize: 12.5 }}>
+              {errorMsg}
+            </div>
+          )}
+
+          {tab === 'ops' && (
+            <OperationsDeck
+              shipments={shipments}
+              analytics={analytics}
+              realPdfs={health?.real_test_pdfs || []}
+              selected={selected}
+              onSelect={setSelected}
+              onUploadFile={handleUploadFile}
+              onRunRealPdf={handleRunRealPdf}
+              onResolve={handleResolve}
+              onDelete={handleDelete}
+              onOpenDispute={handleOpenDispute}
+              onOpenWhatsapp={handleOpenWhatsapp}
+              uploading={uploading}
+              lastExtraction={lastExtraction}
+            />
+          )}
+
+          {tab === 'leads' && (
+            <LeadCommandCenter
+              leads={leads}
+              generating={generatingLeads}
+              serperLive={Boolean(health?.serper_live_enabled)}
+              onGenerateDaily={handleGenerateDailyLeads}
+              onUpdateStatus={handleUpdateLeadStatus}
+            />
+          )}
+
+          {tab === 'commercial' && (
+            <PricingAndSystem health={health} auditEvents={auditEvents} />
+          )}
+        </main>
+      </div>
+
+      {/* Native Top-Layer Light-Dismiss Dialog (modern-web-guidance) */}
+      <dialog
+        ref={dialogRef}
+        className="maritime-dialog"
+        closedby="any"
+        aria-labelledby="maritime-dialog-title"
+      >
+        {modalContent && (
+          <div style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <div>
+                <h2 id="maritime-dialog-title" style={{ fontSize: 16, fontWeight: 600 }}>
+                  {modalContent.title}
+                </h2>
+                <p style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                  {modalContent.subtitle}
+                </p>
+              </div>
+              <form method="dialog">
+                <button type="submit" className="btn-ghost" aria-label="Close dialog">
+                  Close
+                </button>
+              </form>
+            </div>
+
+            <pre
+              className="mono"
+              style={{
+                background: 'var(--bg-inset)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-md)',
+                padding: 14,
+                fontSize: 12,
+                whiteSpace: 'pre-wrap',
+                lineHeight: 1.55,
+                color: 'var(--ink-primary)',
+                maxHeight: 360,
+                overflowY: 'auto',
+              }}
+            >
+              {modalContent.body}
+            </pre>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => navigator.clipboard?.writeText(modalContent.body)}
+              >
+                Copy Text
+              </button>
+              <a
+                href={modalContent.actionUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-primary"
+                style={{ textDecoration: 'none' }}
+              >
+                {modalContent.actionLabel}
+              </a>
+            </div>
+          </div>
+        )}
+      </dialog>
     </div>
   )
 }
