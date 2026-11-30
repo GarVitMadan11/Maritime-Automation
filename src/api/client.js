@@ -66,6 +66,20 @@ export const api = {
   getLeads: () => request('/api/leads'),
   getLeadsExportCsvUrl: () => `${BASE}/api/leads/export.csv`,
   enrichLead: (id) => request(`/api/leads/${encodeURIComponent(id)}/enrich`, { method: 'POST' }),
+  enrichLeadsBatch: (region = 'All', limit = 15) =>
+    request('/api/leads/enrich-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ region, limit }),
+    }),
+  getOutreachStatus: () => request('/api/outreach/status'),
+  startOutreach: (payload) =>
+    request('/api/outreach/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  stopOutreach: () => request('/api/outreach/stop', { method: 'POST' }),
   generateDailyLeads: (regions = ['All'], count = 15) =>
     request('/api/leads/generate-daily', {
       method: 'POST',

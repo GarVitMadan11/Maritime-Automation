@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api/client.js'
 
 const REGIONS = ['All', 'US', 'UK', 'Europe', 'Australia', 'Gulf', 'South America', 'India']
@@ -11,6 +11,57 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
   const [enrichingId, setEnrichingId] = useState(null)
   const [enrichNotice, setEnrichNotice] = useState({})
   const [streamState, setStreamState] = useState({ running: false, extracted: 0, target: 15, message: '' })
+  const [batchEnriching, setBatchEnriching] = useState(false)
+  const [batchEnrichMsg, setBatchEnrichMsg] = useState('')
+  const [outreach, setOutreach] = useState(null)
+  const [maxEmails, setMaxEmails] = useState(50)
+  const [delaySec, setDelaySec] = useState(60)
+  const [dryRun, setDryRun] = useState(true)
+
+  useEffect(() => {
+    let active = true
+    const poll = async () => {
+      try {
+        const st = await api.getOutreachStatus()
+        if (active) setOutreach(st)
+      } catch {
+        // Ignore transient poll error
+      }
+    }
+    poll()
+    const id = setInterval(poll, 2500)
+    return () => { active = false; clearInterval(id) }
+  }, [])
+
+  const handleBatchEnrich = async () => {
+    setBatchEnriching(true)
+    setBatchEnrichMsg(`Scanning up to 15 companies (${selectedRegion}) for public emails & phones...`)
+    try {
+      const res = await api.enrichLeadsBatch(selectedRegion, 15)
+      setBatchEnrichMsg(res.message)
+      if (onRefresh) await onRefresh()
+      setOutreach(await api.getOutreachStatus())
+    } catch (err) {
+      setBatchEnrichMsg(err.message)
+    } finally {
+      setBatchEnriching(false)
+    }
+  }
+
+  const handleStartCampaign = async () => {
+    const res = await api.startOutreach({
+      max_emails: maxEmails,
+      delay_seconds: delaySec,
+      dry_run: dryRun,
+      region: selectedRegion,
+    })
+    setOutreach(res)
+  }
+
+  const handleStopCampaign = async () => {
+    const res = await api.stopOutreach()
+    setOutreach(res)
+  }
 
   const handleStartStream = () => {
     if (streamState.running) return
@@ -150,6 +201,98 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
         </section>
       )}
 
+      {/* Autonomous Staggered Cold Email Campaign Bar (Up to 50 / run) */}
+      <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <div className="panel-title">Autonomous Cold Email Campaign (Safe Staggered Queue — Up to 50)</div>
+            <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
+              Ready to email: <strong className="mono" style={{ color: 'var(--brass-bright)' }}>{outreach?.ready_email_count ?? 0}</strong> lead(s) with emails ·{' '}
+              SMTP: <strong style={{ color: outreach?.smtp?.configured ? 'var(--status-ok)' : 'var(--brass)' }}>
+                {outreach?.smtp?.configured ? `${outreach.smtp.user}` : 'Not configured in .env (Dry-Run works now)'}
+              </strong>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={batchEnriching}
+              onClick={handleBatchEnrich}
+            >
+              <i className="ti ti-mail-search" style={{ color: 'var(--brass)' }} aria-hidden="true" />
+              {batchEnriching ? 'Finding Emails...' : '1. Find Emails (Batch 15)'}
+            </button>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ink-secondary)' }}>
+              Cap:
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={maxEmails}
+                onChange={(e) => setMaxEmails(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                style={{ width: 58, padding: '4px 7px' }}
+              />
+            </label>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ink-secondary)' }}>
+              Delay(s):
+              <input
+                type="number"
+                min={dryRun ? 2 : 30}
+                max={300}
+                value={delaySec}
+                onChange={(e) => setDelaySec(Number(e.target.value) || 60)}
+                style={{ width: 62, padding: '4px 7px' }}
+              />
+            </label>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--ink-secondary)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
+              Dry-Run
+            </label>
+
+            {outreach?.running ? (
+              <button type="button" className="btn-secondary" onClick={handleStopCampaign} style={{ borderColor: 'var(--status-alert)', color: 'var(--status-alert)' }}>
+                Stop Campaign
+              </button>
+            ) : (
+              <button type="button" className="btn-primary" onClick={handleStartCampaign}>
+                <i className="ti ti-send" aria-hidden="true" />
+                {dryRun ? `2. Test Dry-Run (${Math.min(maxEmails, outreach?.ready_email_count ?? 0)})` : `2. Send Live (Up to ${maxEmails})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {batchEnrichMsg && (
+          <div style={{ fontSize: 12, color: 'var(--brass-bright)' }}>{batchEnrichMsg}</div>
+        )}
+
+        {(outreach?.running || (outreach?.sent ?? 0) > 0 || (outreach?.message && outreach.message !== 'Idle')) && (
+          <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+              <span style={{ color: outreach?.running ? 'var(--brass-bright)' : 'var(--status-ok)', fontWeight: 600 }}>
+                {outreach?.message}
+              </span>
+              <span className="mono">
+                {outreach?.sent ?? 0} / {outreach?.target ?? 0} sent {outreach?.failed ? `· ${outreach.failed} failed` : ''}
+              </span>
+            </div>
+            {(outreach?.target ?? 0) > 0 && (
+              <progress value={outreach?.sent ?? 0} max={outreach?.target ?? 1} style={{ width: '100%', height: 6 }} />
+            )}
+            {outreach?.recent_log?.length > 0 && (
+              <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)', display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2 }}>
+                {outreach.recent_log.slice(0, 4).map((ln, idx) => <div key={idx}>{ln}</div>)}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Region Filter Rail */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         {REGIONS.map((region) => (
@@ -235,16 +378,18 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
                   Open LinkedIn
                 </a>
 
-                <a
-                  href={lead.whatsapp_link}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-secondary"
-                  style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11.5 }}
-                >
-                  <i className="ti ti-brand-whatsapp" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
-                  WhatsApp
-                </a>
+                {lead.whatsapp_number && lead.whatsapp_number.replace(/\D/g, '').length >= 9 && (
+                  <a
+                    href={lead.whatsapp_link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-secondary"
+                    style={{ textDecoration: 'none', padding: '5px 10px', fontSize: 11.5 }}
+                  >
+                    <i className="ti ti-brand-whatsapp" style={{ color: 'var(--status-ok)' }} aria-hidden="true" />
+                    WhatsApp
+                  </a>
+                )}
 
                 <button
                   type="button"

@@ -28,7 +28,7 @@ def start_backend_if_needed() -> None:
     if is_port_open():
         return
     uvicorn_exe = ROOT / ".venv" / "Scripts" / "uvicorn.exe"
-    cmd = [str(uvicorn_exe), "backend.main:app", "--app-dir", str(ROOT), "--host", "127.0.0.1", "--port", "8000"]
+    cmd = [str(uvicorn_exe), "backend.main:app", "--app-dir", str(ROOT), "--host", "127.0.0.1", "--port", "8000", "--reload"]
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(cmd, cwd=str(ROOT), creationflags=creation_flags)
     for _ in range(40):

@@ -118,6 +118,8 @@ def init_db() -> None:
         # Safe migrations for pre-existing local SQLite databases
         _ensure_column(conn, "shipments", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
         _ensure_column(conn, "leads", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+        _ensure_column(conn, "leads", "emailed_at", "TEXT")
+        _ensure_column(conn, "leads", "unsubscribed", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "audit_events", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
 
 

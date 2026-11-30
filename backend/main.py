@@ -37,6 +37,7 @@ from backend.database import (
     utc_now,
 )
 from backend.dispute_pdf import render_dispute_dossier_pdf
+from backend.email_outreach import campaign_manager
 from backend.exporters import export_shipments_csv, export_shipments_xlsx
 from backend.extractor import (
     build_dispute_packet,
@@ -71,6 +72,18 @@ class LeadGenerateRequest(BaseModel):
 
 class LeadStatusUpdate(BaseModel):
     status: str
+
+
+class OutreachStartRequest(BaseModel):
+    max_emails: int = 50
+    delay_seconds: int = 60
+    dry_run: bool = True
+    region: str = "All"
+
+
+class BatchEnrichRequest(BaseModel):
+    limit: int = 15
+    region: str = "All"
 
 
 class ShipmentPatch(BaseModel):
@@ -865,6 +878,113 @@ async def generate_daily_leads_endpoint(
         workspace_id=workspace_id,
     )
     return {"generated_count": len(generated), "leads": generated}
+
+
+@app.post("/api/leads/enrich-batch")
+async def enrich_leads_batch(
+    req: BatchEnrichRequest,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    import asyncio
+
+    cap = max(1, min(25, req.limit))
+    with get_conn() as conn:
+        if req.region and req.region != "All":
+            rows = conn.execute(
+                """
+                SELECT * FROM leads
+                WHERE workspace_id = ? AND status != 'archived'
+                  AND (email IS NULL OR email = '')
+                  AND region = ?
+                ORDER BY icp_score DESC
+                LIMIT ?
+                """,
+                (workspace_id, req.region, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM leads
+                WHERE workspace_id = ? AND status != 'archived'
+                  AND (email IS NULL OR email = '')
+                ORDER BY icp_score DESC
+                LIMIT ?
+                """,
+                (workspace_id, cap),
+            ).fetchall()
+    targets = [row_to_lead(r) for r in rows]
+    if not targets:
+        return {"scanned": 0, "emails_found": 0, "phones_found": 0, "message": "All active leads already checked."}
+
+    results = await asyncio.gather(*(enrich_lead_contact(l) for l in targets), return_exceptions=True)
+    emails_found = 0
+    phones_found = 0
+    with get_conn() as conn:
+        for lead, res in zip(targets, results):
+            if isinstance(res, Exception) or not res.get("enriched"):
+                continue
+            if res.get("email"):
+                emails_found += 1
+            if res.get("whatsapp_number"):
+                phones_found += 1
+            conn.execute(
+                """
+                UPDATE leads
+                SET website = ?, whatsapp_number = ?, whatsapp_link = ?, email = ?
+                WHERE id = ? AND workspace_id = ?
+                """,
+                (
+                    res["website"], res["whatsapp_number"],
+                    res["whatsapp_link"], res["email"],
+                    lead["id"], workspace_id,
+                ),
+            )
+    log_event(
+        "BATCH_ENRICHED",
+        f"Scanned {len(targets)} companies → {emails_found} email(s), {phones_found} phone(s)",
+        workspace_id=workspace_id,
+    )
+    return {
+        "scanned": len(targets),
+        "emails_found": emails_found,
+        "phones_found": phones_found,
+        "message": f"Scanned {len(targets)} companies: found {emails_found} email(s) & {phones_found} phone(s).",
+    }
+
+
+@app.get("/api/outreach/status")
+def outreach_status(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    with get_conn() as conn:
+        ready = conn.execute(
+            """
+            SELECT COUNT(*) FROM leads
+            WHERE workspace_id = ? AND status != 'archived'
+              AND (emailed_at IS NULL OR emailed_at = '')
+              AND COALESCE(unsubscribed, 0) = 0
+              AND email IS NOT NULL AND email != ''
+            """,
+            (workspace_id,),
+        ).fetchone()[0]
+    return {**campaign_manager.get_status(), "ready_email_count": ready}
+
+
+@app.post("/api/outreach/start")
+async def outreach_start(
+    req: OutreachStartRequest,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    return campaign_manager.start(
+        workspace_id=workspace_id,
+        max_emails=req.max_emails,
+        delay_seconds=req.delay_seconds,
+        dry_run=req.dry_run,
+        region=req.region,
+    )
+
+
+@app.post("/api/outreach/stop")
+def outreach_stop() -> dict[str, Any]:
+    return campaign_manager.stop()
 
 
 @app.post("/api/leads/{lead_id}/enrich")

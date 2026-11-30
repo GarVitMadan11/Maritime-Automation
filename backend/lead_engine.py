@@ -185,12 +185,55 @@ def _is_decision_maker(role: str, snippet: str) -> bool:
     return any(k in blob for k in DECISION_MAKER_KEYWORDS)
 
 
+GENERIC_COMPANY_STOPWORDS = {
+    "freight", "forwarding", "forwarder", "international", "logistics", "shipping",
+    "cargo", "maritime", "ocean", "sea", "air", "customs", "broker", "brokerage",
+    "drayage", "carrier", "transport", "transportation", "supply", "chain", "import",
+    "export", "global", "worldwide", "services", "solutions", "group", "company",
+    "corp", "corporation", "inc", "llc", "ltd", "limited", "pty", "bv", "nv", "gmbh",
+    "sa", "sac", "ltda", "pvt", "co", "asset", "based", "independent", "uk", "us", "usa",
+    "uae", "india", "australia", "europe", "team", "consulting", "consultant", "specialist",
+    "challenge", "operations", "management", "manager", "director", "owner",
+}
+
+
+def _distinctive_company_tokens(company: str) -> list[str]:
+    words = re.findall(r"[a-z0-9]{3,}", (company or "").lower())
+    return [w for w in words if w not in GENERIC_COMPANY_STOPWORDS]
+
+
+def _is_generic_company_name(company: str) -> bool:
+    if not company or company.endswith("Freight & Logistics Team"):
+        return True
+    return len(_distinctive_company_tokens(company)) == 0
+
+
+def _domain_matches_company(url: str, company: str, result_title: str = "") -> bool:
+    from urllib.parse import urlparse
+
+    tokens = _distinctive_company_tokens(company)
+    if not tokens:
+        return False
+    host = (urlparse(url).netloc or "").lower().replace("www.", "")
+    # 1. Direct brand token or 5-char prefix in domain (e.g. velocity -> velocityg.com)
+    if any(tok in host or (len(tok) >= 5 and tok[:5] in host) for tok in tokens):
+        return True
+    # 2. Acronym domain fallback (e.g. "Apex Maritime Forwarding" -> "amf-usa.com")
+    #    Confirmed by requiring the distinctive brand word to appear in the site's Google title
+    words = [w for w in re.findall(r"[a-z0-9]+", (company or "").lower()) if w not in {"ltd", "llc", "inc", "pty", "bv", "nv", "gmbh", "pvt", "co", "uk", "us", "usa"}]
+    acronym = "".join(w[0] for w in words if w)
+    title_low = (result_title or "").lower()
+    if len(acronym) >= 3 and acronym in host and any(tok in title_low for tok in tokens):
+        return True
+    return False
+
+
 def _clean_company_candidate(raw: str) -> str:
-    c = re.sub(r"\s*\|\s*.*$", "", raw).strip(" -–—|,.;:")
+    c = re.sub(r"\s*\|\s*.*$", "", raw).strip(" -–—|,.;:&")
     c = re.sub(r"\.{2,}$", "", c).strip()
-    if len(c) < 2 or len(c) > 65:
+    if len(c) < 3 or len(c) > 65:
         return ""
-    if c.lower() in {"linkedin", "united states", "united kingdom", "dubai", "india", "netherlands", "australia"}:
+    if _is_generic_company_name(c):
         return ""
     return c
 
@@ -408,6 +451,16 @@ async def enrich_lead_contact(lead: dict[str, Any]) -> dict[str, Any]:
     if not api_key or not company:
         return {"enriched": False, "message": "SERPER_API_KEY or company name missing."}
 
+    if _is_generic_company_name(company):
+        return {
+            "enriched": False,
+            "website": "",
+            "whatsapp_number": "",
+            "whatsapp_link": lead.get("whatsapp_link", ""),
+            "email": "",
+            "message": f"Skipped lookup: '{company}' is a generic headline, not a verifiable company name (use Open LinkedIn).",
+        }
+
     website = lead.get("website") or ""
     phone = lead.get("whatsapp_number") or ""
     email = lead.get("email") or ""
@@ -423,32 +476,75 @@ async def enrich_lead_contact(lead: dict[str, Any]) -> dict[str, Any]:
                 for item in r.json().get("organic", []):
                     u = item.get("link") or ""
                     if u.startswith("http") and not any(bad in u.lower() for bad in ["linkedin.com", "zoominfo", "dnb.com", "yelp.com", "yellowpages", "mapquest"]):
-                        website = u
-                        break
+                        if _domain_matches_company(u, company, item.get("title") or ""):
+                            website = u
+                            break
+
+        def _scan_html(html_text: str) -> tuple[str, str]:
+            found_phone = ""
+            found_email = ""
+            wa_m = re.search(r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=)(\+?\d{9,15})", html_text)
+            if wa_m:
+                found_phone = "+" + re.sub(r"\D", "", wa_m.group(1))
+            if not found_phone:
+                tel_m = re.search(r'href=["\']tel:([+\d\-\s\(\)]{9,20})["\']', html_text, re.IGNORECASE)
+                if tel_m:
+                    found_phone = tel_m.group(1).strip()
+            if not found_phone:
+                ph_m = re.search(r"(\+\d{1,3}[\s\-]?\(?\d{2,4}\)?[\s\-]?\d{3,4}[\s\-]?\d{3,4})", html_text)
+                if ph_m:
+                    found_phone = ph_m.group(1).strip()
+
+            # Prefer mailto: links first, then plain email strings
+            candidates = re.findall(r'mailto:([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})', html_text, re.IGNORECASE)
+            candidates += re.findall(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b", html_text)
+            skip_tokens = (
+                "example.com", "sentry", "wixpress", "wordpress", "schema.org",
+                "noreply", "no-reply", "donotreply", "privacy@", "gdpr@", "abuse@",
+                "webmaster@", ".png", ".jpg", ".jpeg", ".svg", ".webp", ".css", ".js",
+            )
+            for cand in candidates:
+                low = cand.lower()
+                if any(tok in low for tok in skip_tokens):
+                    continue
+                found_email = low
+                break
+            return found_phone, found_email
 
         if website:
+            from urllib.parse import urljoin, urlparse
+
+            parsed_base = f"{urlparse(website).scheme}://{urlparse(website).netloc}"
+            urls_to_check = [website]
             try:
                 page = await client.get(website)
                 if page.status_code == 200:
                     html = page.text[:150_000]
-                    # 1. Direct WhatsApp link
-                    wa_m = re.search(r"(?:wa\.me/|api\.whatsapp\.com/send\?phone=)(\+?\d{9,15})", html)
-                    if wa_m:
-                        phone = "+" + re.sub(r"\D", "", wa_m.group(1))
-                    # 2. tel: link or international phone pattern
-                    if not phone:
-                        tel_m = re.search(r'href=["\']tel:([+\d\-\s\(\)]{9,20})["\']', html, re.IGNORECASE)
-                        if tel_m:
-                            phone = tel_m.group(1).strip()
-                    if not phone:
-                        ph_m = re.search(r"(\+\d{1,3}[\s\-]?\(?\d{2,4}\)?[\s\-]?\d{3,4}[\s\-]?\d{3,4})", html)
-                        if ph_m:
-                            phone = ph_m.group(1).strip()
-                    # 3. Corporate email
-                    if not email:
-                        em_m = re.search(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b", html)
-                        if em_m and not any(skip in em_m.group(1).lower() for skip in ["example.com", "sentry", "wixpress", ".png", ".jpg"]):
-                            email = em_m.group(1).lower()
+                    p, e = _scan_html(html)
+                    phone = phone or p
+                    email = email or e
+                    # If email or phone still missing, check discovered contact link or /contact, /contact-us
+                    if not email or not phone:
+                        contact_links = re.findall(
+                            r'href=["\']([^"\']*(?:contact|about)[^"\']*)["\']', html, re.IGNORECASE
+                        )
+                        extra_urls = [urljoin(parsed_base, lnk) for lnk in contact_links[:2]]
+                        extra_urls += [f"{parsed_base}/contact", f"{parsed_base}/contact-us"]
+                        seen_u = {website}
+                        for u in extra_urls:
+                            if u in seen_u or not u.startswith(parsed_base):
+                                continue
+                            seen_u.add(u)
+                            try:
+                                sub = await client.get(u, timeout=7.0)
+                                if sub.status_code == 200:
+                                    p2, e2 = _scan_html(sub.text[:120_000])
+                                    phone = phone or p2
+                                    email = email or e2
+                                    if email and phone:
+                                        break
+                            except Exception:
+                                continue
             except Exception:
                 pass
 
