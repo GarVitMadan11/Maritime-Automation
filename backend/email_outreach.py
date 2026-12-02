@@ -155,6 +155,7 @@ class CampaignManager:
                     """
                     SELECT * FROM leads
                     WHERE workspace_id = ? AND status != 'archived'
+                      AND COALESCE(verdict, 'NEEDS_REVIEW') != 'REJECTED'
                       AND (emailed_at IS NULL OR emailed_at = '')
                       AND COALESCE(unsubscribed, 0) = 0
                       AND email IS NOT NULL AND email != ''
@@ -169,6 +170,7 @@ class CampaignManager:
                     """
                     SELECT * FROM leads
                     WHERE workspace_id = ? AND status != 'archived'
+                      AND COALESCE(verdict, 'NEEDS_REVIEW') != 'REJECTED'
                       AND (emailed_at IS NULL OR emailed_at = '')
                       AND COALESCE(unsubscribed, 0) = 0
                       AND email IS NOT NULL AND email != ''
@@ -225,7 +227,11 @@ class CampaignManager:
                     self.state["skipped"] += 1
                     continue
 
-                subject, body = compose_cold_email(lead, from_name=cfg["from_name"])
+                if lead.get("cold_email_subject") and lead.get("cold_email_body"):
+                    subject = lead["cold_email_subject"]
+                    body = lead["cold_email_body"]
+                else:
+                    subject, body = compose_cold_email(lead, from_name=cfg["from_name"])
                 self.state["current_recipient"] = f"{lead['decision_maker_name']} <{to_email}>"
                 self.state["message"] = (
                     f"{'[DRY-RUN] ' if dry_run else ''}Sending {idx + 1}/{len(queue)} to {lead['company_name']} ({to_email})..."

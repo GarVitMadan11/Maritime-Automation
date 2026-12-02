@@ -27,6 +27,25 @@ export const api = {
   getExportXlsxUrl: () => `${BASE}/api/shipments/export.xlsx`,
   getDemoAuditPdfUrl: (clientName) =>
     `${BASE}/api/audit/demo-pdf?client_name=${encodeURIComponent(clientName || 'Prospective Maritime Client')}`,
+  getSampleInvoicesCsvUrl: () => `${BASE}/api/audit/sample-invoices.csv`,
+  uploadBatchInvoicesAudit: async (file, clientName) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('client_name', clientName || 'Prospective Maritime Client')
+    return request('/api/audit/invoices-batch', { method: 'POST', body: fd })
+  },
+  downloadBatchInvoicesAuditPdf: async (file, clientName) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('client_name', clientName || 'Prospective Maritime Client')
+    const res = await fetch(`${BASE}/api/audit/invoices-batch-pdf`, {
+      method: 'POST',
+      headers: { 'X-Workspace-Id': currentWorkspace },
+      body: fd,
+    })
+    if (!res.ok) throw new Error(await res.text())
+    return res.blob()
+  },
   uploadDocument: (file) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -72,6 +91,8 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ region, limit }),
     }),
+  reverifyLeads: (limit = 100) =>
+    request(`/api/leads/reverify-all?limit=${encodeURIComponent(limit)}`, { method: 'POST' }),
   getOutreachStatus: () => request('/api/outreach/status'),
   startOutreach: (payload) =>
     request('/api/outreach/start', {
@@ -93,4 +114,15 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
   getAuditLogs: () => request('/api/audit-logs?limit=100'),
+  getHitlActions: () => request('/api/hitl/actions'),
+  approveHitlAction: (id) =>
+    request(`/api/hitl/actions/${encodeURIComponent(id)}/approve`, { method: 'POST' }),
+  dismissHitlAction: (id) =>
+    request(`/api/hitl/actions/${encodeURIComponent(id)}/dismiss`, { method: 'POST' }),
+  auditInvoice: (payload) =>
+    request('/api/shipments/audit-invoice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 }

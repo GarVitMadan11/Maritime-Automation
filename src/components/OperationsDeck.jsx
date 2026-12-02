@@ -45,6 +45,8 @@ export function OperationsDeck({
   onOpenWhatsapp,
   uploading,
   lastExtraction,
+  hitlActions = [],
+  onRefresh,
 }) {
   const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
@@ -54,6 +56,15 @@ export function OperationsDeck({
   const [editHold, setEditHold] = useState('released')
   const [savingEdit, setSavingEdit] = useState(false)
   const [trackingMsg, setTrackingMsg] = useState('')
+  const [invDischarge, setInvDischarge] = useState('')
+  const [invGateOut, setInvGateOut] = useState('')
+  const [invFreeDays, setInvFreeDays] = useState(4)
+  const [invBilledUsd, setInvBilledUsd] = useState(1960)
+  const [invHoldDays, setInvHoldDays] = useState(1)
+  const [invClosedDays, setInvClosedDays] = useState(1)
+  const [invAuditResult, setInvAuditResult] = useState(null)
+  const [auditingInv, setAuditingInv] = useState(false)
+  const [hitlBusyId, setHitlBusyId] = useState(null)
   const fileInputRef = useRef(null)
 
   useEffect(() => {
@@ -63,7 +74,63 @@ export function OperationsDeck({
     setEditCustoms(selected.customs_status || 'cleared')
     setEditHold(selected.freight_hold || 'released')
     setTrackingMsg('')
+    const eta = selected.eta || new Date(Date.now() - 10 * 86400000).toISOString().slice(0, 10)
+    setInvDischarge(eta)
+    setInvGateOut(new Date().toISOString().slice(0, 10))
+    setInvFreeDays(selected.free_days || 4)
+    setInvAuditResult(null)
   }, [selected])
+
+  const handleRunInvoiceAudit = async () => {
+    if (!selected) return
+    setAuditingInv(true)
+    try {
+      const res = await api.auditInvoice({
+        container: selected.container,
+        pod: selected.pod,
+        equipment_type: selected.equipment_type || '40HC',
+        discharge_or_avail_date: invDischarge,
+        gate_out_or_return_date: invGateOut,
+        contracted_free_days: Number(invFreeDays) || 4,
+        carrier_billed_usd: Number(invBilledUsd) || 0,
+        exclude_weekends: true,
+        carrier_hold_days: Number(invHoldDays) || 0,
+        terminal_closed_days: Number(invClosedDays) || 0,
+        carrier: selected.carrier || 'MAERSK',
+        mbl: selected.mbl || '',
+        shipment_id: selected.id,
+      })
+      setInvAuditResult(res)
+      if (onRefresh) await onRefresh()
+    } finally {
+      setAuditingInv(false)
+    }
+  }
+
+  const handleApproveHitl = async (action) => {
+    setHitlBusyId(action.id)
+    try {
+      await api.approveHitlAction(action.id)
+      if (action.channel_url) {
+        window.open(action.channel_url, '_blank', 'noopener,noreferrer')
+      } else if (action.draft_body) {
+        await navigator.clipboard?.writeText(action.draft_body)
+      }
+      if (onRefresh) await onRefresh()
+    } finally {
+      setHitlBusyId(null)
+    }
+  }
+
+  const handleDismissHitl = async (actionId) => {
+    setHitlBusyId(actionId)
+    try {
+      await api.dismissHitlAction(actionId)
+      if (onRefresh) await onRefresh()
+    } finally {
+      setHitlBusyId(null)
+    }
+  }
 
   const filtered = shipments.filter((s) => {
     if (filter !== 'all' && s.status !== filter) return false
@@ -173,7 +240,7 @@ export function OperationsDeck({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,.eml,.txt,.csv"
+            accept=".pdf,.eml,.txt,.csv,.png,.jpg,.jpeg,.webp"
             style={{ display: 'none' }}
             onChange={(e) => {
               if (e.target.files?.[0]) onUploadFile(e.target.files[0])
@@ -221,13 +288,25 @@ export function OperationsDeck({
             borderColor: 'var(--brass-border)',
             background: 'rgba(222,163,92,0.06)',
             fontSize: 12.5,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
           }}
         >
-          <strong style={{ color: 'var(--brass-bright)' }}>Uploaded {lastExtraction.filename}:</strong>{' '}
-          Found <strong>{lastExtraction.containers_detected} container(s)</strong> · Ship:{' '}
-          <span className="mono">{lastExtraction.vessel || 'Not listed'}</span> · Port:{' '}
-          <span className="mono">{lastExtraction.pod || 'Not listed'}</span> · Free Storage Ends:{' '}
-          <span className="mono">{lastExtraction.free_time_deadline || 'Missing — please enter on right'}</span>
+          <div>
+            <strong style={{ color: 'var(--brass-bright)' }}>Uploaded {lastExtraction.filename}:</strong>{' '}
+            Found <strong>{lastExtraction.containers_detected} container(s)</strong> · Ship:{' '}
+            <span className="mono">{lastExtraction.vessel || 'Not listed'}</span> · Port:{' '}
+            <span className="mono">{lastExtraction.pod || 'Not listed'}</span> · Free Storage Ends:{' '}
+            <span className="mono">{lastExtraction.free_time_deadline || 'Missing — please enter on right'}</span>
+          </div>
+          <span className="badge badge-clean">
+            {lastExtraction.extraction_mode === 'hybrid_gemini_iso6346'
+              ? 'Hybrid Gemini Vision + ISO 6346'
+              : 'Deterministic ISO 6346'}
+          </span>
         </div>
       )}
 
@@ -541,6 +620,163 @@ export function OperationsDeck({
             </div>
             <ContainerShipBlueprint />
           </div>
+        </section>
+      </div>
+
+      {/* ── Row 5: Human-in-the-Loop Approvals Desk + Carrier D&D Invoice Overcharge Auditor ── */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 1fr', gap: 16 }}>
+        <section className="panel" aria-label="Human-in-the-Loop Approvals Queue" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="panel-header" style={{ marginBottom: 0 }}>
+            <div>
+              <span className="panel-title">Human-in-the-Loop Approvals Desk</span>
+              <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                AI prepares dispatch alerts, hold escalations &amp; credit disputes — nothing sends until you click Approve.
+              </div>
+            </div>
+            <span className="badge badge-urgent">
+              {hitlActions.filter((a) => a.status === 'pending').length} Pending
+            </span>
+          </div>
+
+          {hitlActions.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: 'var(--ink-muted)', padding: '16px 0' }}>
+              No pending exception actions right now.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340, overflowY: 'auto' }}>
+              {hitlActions.slice(0, 6).map((act) => (
+                <div
+                  key={act.id}
+                  style={{
+                    background: 'var(--bg-inset)',
+                    border: `1px solid ${act.status === 'approved' ? 'rgba(92,184,132,0.35)' : 'var(--border-subtle)'}`,
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '10px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-primary)' }}>
+                      {act.title}
+                    </div>
+                    <span className={act.status === 'approved' ? 'badge badge-clean' : 'badge badge-urgent'}>
+                      {act.status === 'approved' ? 'Approved' : act.action_type.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                    To: <strong style={{ color: 'var(--brass-bright)' }}>{act.recipient}</strong> · Exposure: {fmtUsd(act.exposure_usd)}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', whiteSpace: 'pre-wrap', maxHeight: 74, overflow: 'hidden' }}>
+                    {act.draft_body}
+                  </div>
+                  {act.status === 'pending' && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={hitlBusyId === act.id}
+                        onClick={() => handleApproveHitl(act)}
+                        style={{ padding: '4px 10px', fontSize: 11.5 }}
+                      >
+                        <i className="ti ti-check" aria-hidden="true" />
+                        Approve &amp; Launch
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={hitlBusyId === act.id}
+                        onClick={() => handleDismissHitl(act.id)}
+                        style={{ padding: '4px 9px', fontSize: 11.5, color: 'var(--ink-muted)' }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-label="Carrier D&D Invoice Overcharge Auditor" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="panel-header" style={{ marginBottom: 0 }}>
+            <div>
+              <span className="panel-title">Carrier D&amp;D Invoice Overcharge Auditor</span>
+              <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                Audits billed days against free time, weekends &amp; hold waivers (OSRA 2022 / Tariff).
+              </div>
+            </div>
+            {selected && <span className="mono" style={{ fontSize: 11.5, color: 'var(--brass-bright)' }}>{selected.container}</span>}
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Discharge / Available
+              <input type="date" className="mono" value={invDischarge} onChange={(e) => setInvDischarge(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Gate-Out / Empty Return
+              <input type="date" className="mono" value={invGateOut} onChange={(e) => setInvGateOut(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Contract Free Days
+              <input type="number" min={0} max={30} value={invFreeDays} onChange={(e) => setInvFreeDays(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Carrier Billed (USD)
+              <input type="number" min={0} step="10" value={invBilledUsd} onChange={(e) => setInvBilledUsd(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Carrier / DO Hold Days
+              <input type="number" min={0} max={30} value={invHoldDays} onChange={(e) => setInvHoldDays(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              Gate / Appt Closed Days
+              <input type="number" min={0} max={30} value={invClosedDays} onChange={(e) => setInvClosedDays(e.target.value)} />
+            </label>
+          </div>
+
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={!selected || auditingInv}
+            onClick={handleRunInvoiceAudit}
+            style={{ justifyContent: 'center' }}
+          >
+            <i className="ti ti-calculator" aria-hidden="true" />
+            {auditingInv ? 'Auditing Invoice...' : 'Run Overcharge Audit'}
+          </button>
+
+          {invAuditResult && (
+            <div
+              style={{
+                background: 'var(--bg-inset)',
+                border: `1px solid ${invAuditResult.overcharge_usd > 0 ? 'rgba(207,110,92,0.45)' : 'rgba(92,184,132,0.4)'}`,
+                borderRadius: 'var(--radius-sm)',
+                padding: '10px 12px',
+                fontSize: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={{ fontWeight: 600, color: invAuditResult.overcharge_usd > 0 ? 'var(--status-alert)' : 'var(--status-ok)' }}>
+                {invAuditResult.verdict === 'OVERCHARGE_DETECTED'
+                  ? `OVERCHARGE DETECTED: ${fmtUsd(invAuditResult.overcharge_usd)} (${invAuditResult.overcharged_days}d extra billed)`
+                  : 'BILL VERIFIED ACCURATE'}
+              </div>
+              <div style={{ color: 'var(--ink-secondary)' }}>
+                Rightful bill: <strong className="mono">{fmtUsd(invAuditResult.rightful_usd)}</strong> ({invAuditResult.rightful_billable_days} billable days · {invAuditResult.weekend_days_excluded} weekend days excluded)
+              </div>
+              {invAuditResult.dispute_grounds?.length > 0 && (
+                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                  {invAuditResult.dispute_grounds.join(' ')}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
     </div>

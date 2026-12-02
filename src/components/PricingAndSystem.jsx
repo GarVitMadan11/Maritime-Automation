@@ -33,9 +33,45 @@ export function PricingAndSystem({ health, auditEvents, onSyncInbox, inboxSyncMs
   const [avgPenalty, setAvgPenalty] = useState(780)
   const [auditClient, setAuditClient] = useState('')
   const [auditBusy, setAuditBusy] = useState(false)
+  const [invAuditBusy, setInvAuditBusy] = useState(false)
+  const [invAuditRes, setInvAuditRes] = useState(null)
+  const [invFile, setInvFile] = useState(null)
+  const [invErr, setInvErr] = useState('')
   const zipRef = useRef(null)
+  const invRef = useRef(null)
   const annualExposure = monthlyContainers * avgPenalty * 12 * 0.14
   const estSavings = Math.round(annualExposure * 0.72)
+
+  const handleInvoiceSpreadsheet = async (file) => {
+    if (!file) return
+    setInvFile(file)
+    setInvAuditBusy(true)
+    setInvErr('')
+    try {
+      const res = await api.uploadBatchInvoicesAudit(file, auditClient || 'Prospective Maritime Client')
+      setInvAuditRes(res)
+    } catch (err) {
+      setInvErr(err.message)
+    } finally {
+      setInvAuditBusy(false)
+    }
+  }
+
+  const handleDownloadRecoveryPdf = async () => {
+    if (!invFile) return
+    setInvAuditBusy(true)
+    try {
+      const blob = await api.downloadBatchInvoicesAuditPdf(invFile, auditClient || 'Prospective Maritime Client')
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `Cash_Recovery_Audit_${(auditClient || 'Client').replace(/\s+/g, '_')}.pdf`
+      a.click()
+      URL.revokeObjectURL(url)
+    } finally {
+      setInvAuditBusy(false)
+    }
+  }
 
   const handleZipUpload = async (file) => {
     if (!file) return
@@ -135,6 +171,53 @@ export function PricingAndSystem({ health, auditEvents, onSyncInbox, inboxSyncMs
               }}
             />
           </div>
+        </section>
+
+        <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="panel-title">Client D&amp;D Cash-Recovery Auditor (CSV / Excel → Recovery PDF)</div>
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+            Upload a prospect&apos;s closed container D&amp;D bills (`.csv` or `.xlsx`) to calculate exact overcharges across weekends, port holidays, holds &amp; closed terminal gates.
+          </p>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={invAuditBusy}
+              onClick={() => invRef.current?.click()}
+            >
+              <i className="ti ti-file-spreadsheet" aria-hidden="true" />
+              {invAuditBusy ? 'Auditing Bills...' : 'Upload Bills (CSV / XLSX)'}
+            </button>
+            <a href={api.getSampleInvoicesCsvUrl()} className="btn-secondary" style={{ textDecoration: 'none' }}>
+              Sample CSV
+            </a>
+            {invFile && invAuditRes && (
+              <button type="button" className="btn-secondary" disabled={invAuditBusy} onClick={handleDownloadRecoveryPdf}>
+                Download Recovery PDF
+              </button>
+            )}
+            <input
+              ref={invRef}
+              type="file"
+              accept=".csv,.xlsx"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                if (e.target.files?.[0]) handleInvoiceSpreadsheet(e.target.files[0])
+                e.target.value = ''
+              }}
+            />
+          </div>
+          {invErr && <div style={{ fontSize: 12, color: 'var(--status-alert)' }}>{invErr}</div>}
+          {invAuditRes && (
+            <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--brass-border)', borderRadius: 'var(--radius-sm)', padding: '10px 12px', fontSize: 12 }}>
+              <div>
+                Audited <strong className="mono">{invAuditRes.invoices_audited}</strong> bills · Overcharged:{' '}
+                <strong className="mono" style={{ color: 'var(--status-alert)' }}>{invAuditRes.overcharged_count}</strong> · Recoverable:{' '}
+                <strong className="mono" style={{ color: 'var(--status-ok)' }}>${invAuditRes.total_overcharge_usd?.toLocaleString()}</strong>{' '}
+                ({invAuditRes.overcharge_pct}% of ${invAuditRes.total_billed_usd?.toLocaleString()} billed)
+              </div>
+            </div>
+          )}
         </section>
 
         <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>

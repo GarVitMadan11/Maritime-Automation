@@ -29,6 +29,7 @@ export default function App() {
   const [shipments, setShipments] = useState([])
   const [analytics, setAnalytics] = useState({})
   const [leads, setLeads] = useState([])
+  const [hitlActions, setHitlActions] = useState([])
   const [auditEvents, setAuditEvents] = useState([])
   const [health, setHealth] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -42,17 +43,19 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sRes, lRes, hRes, aRes] = await Promise.all([
+      const [sRes, lRes, hRes, aRes, hitlRes] = await Promise.all([
         api.getShipments(),
         api.getLeads(),
         api.getHealth(),
         api.getAuditLogs(),
+        api.getHitlActions(),
       ])
       setShipments(sRes.shipments || [])
       setAnalytics(sRes.analytics || {})
       setLeads(lRes.leads || [])
       setHealth(hRes)
       setAuditEvents(aRes.events || [])
+      setHitlActions(hitlRes.actions || [])
       setSelected((prev) =>
         prev ? (sRes.shipments || []).find((x) => x.id === prev.id) || null : (sRes.shipments?.[0] || null)
       )
@@ -252,6 +255,8 @@ export default function App() {
             leads={leads}
             generating={generatingLeads}
             serperLive={Boolean(health?.serper_live_enabled)}
+            geminiEnabled={Boolean(health?.gemini?.enabled)}
+            geminiModel={health?.gemini?.model || ''}
             onGenerateDaily={handleGenerateDailyLeads}
             onUpdateStatus={handleUpdateLeadStatus}
             onRefresh={refreshAll}
@@ -353,6 +358,8 @@ export default function App() {
               onOpenWhatsapp={handleOpenWhatsapp}
               uploading={uploading}
               lastExtraction={lastExtraction}
+              hitlActions={hitlActions}
+              onRefresh={refreshAll}
             />
           )}
 
@@ -361,8 +368,11 @@ export default function App() {
               leads={leads}
               generating={generatingLeads}
               serperLive={Boolean(health?.serper_live_enabled)}
+              geminiEnabled={Boolean(health?.gemini?.enabled)}
+              geminiModel={health?.gemini?.model || ''}
               onGenerateDaily={handleGenerateDailyLeads}
               onUpdateStatus={handleUpdateLeadStatus}
+              onRefresh={refreshAll}
             />
           )}
 

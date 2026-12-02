@@ -15,6 +15,7 @@ from typing import Any
 
 import pdfplumber
 
+from backend.gemini_maritime_extractor import extract_document_with_gemini_sync
 from backend.tariffs import calculate_regional_tariff
 
 # ISO 6346 letter-to-numeric table (omits 11, 22, 33)
@@ -392,10 +393,12 @@ def tariff_rate_usd(equipment_type: str, pod: str | None) -> int:
 def extract_maritime_document(
     filename: str,
     raw_bytes: bytes,
+    enable_ai_fallback: bool = True,
 ) -> dict[str, Any]:
     """
-    Universal entry point for PDF, EML, TXT, or CSV maritime documents.
-    Returns document metadata + list of normalized container records.
+    Universal entry point for PDF, EML, TXT, CSV, or scanned image maritime documents.
+    Runs deterministic pdfplumber + ISO 6346 extraction first, then triggers
+    Gemini multimodal fallback if scanned/low-confidence fields remain missing.
     """
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
     tables: list[list[list[str | None]]] = []
@@ -412,6 +415,8 @@ def extract_maritime_document(
             tables.extend(ptbls)
             page_count += pcnt
         text = "\n\n".join(combined)
+    elif ext in {"png", "jpg", "jpeg", "webp"}:
+        text = ""
     else:
         text = raw_bytes.decode("utf-8", errors="replace")
 
@@ -420,6 +425,67 @@ def extract_maritime_document(
     mbl, hbl = _extract_bl_numbers(text, tables)
     dates = _extract_dates_and_free_time(text, tables)
     containers = _extract_containers(text)
+
+    extraction_mode = "deterministic_iso6346"
+    ai_filled_fields: list[str] = []
+
+    needs_ai = (
+        enable_ai_fallback
+        and ext in {"pdf", "png", "jpg", "jpeg", "webp"}
+        and (not containers or not dates["free_time_deadline"] or not vessel or len(text.strip()) < 80)
+    )
+    if needs_ai:
+        ai_doc = extract_document_with_gemini_sync(filename, raw_bytes, text_hint=text)
+        if ai_doc and not ai_doc.get("is_blank_template"):
+            extraction_mode = "hybrid_gemini_iso6346"
+            if not vessel and ai_doc.get("vessel"):
+                vessel = ai_doc["vessel"].strip().upper()
+                ai_filled_fields.append("vessel")
+            if not voyage and ai_doc.get("voyage"):
+                voyage = ai_doc["voyage"].strip().upper()
+            if not pol and ai_doc.get("pol"):
+                pol = ai_doc["pol"].strip()
+            if not pod and ai_doc.get("pod"):
+                pod = ai_doc["pod"].strip()
+                ai_filled_fields.append("pod")
+            if not mbl and ai_doc.get("mbl"):
+                mbl = ai_doc["mbl"].strip().upper()
+            if not hbl and ai_doc.get("hbl"):
+                hbl = ai_doc["hbl"].strip().upper()
+            if not dates["eta"] and ai_doc.get("eta"):
+                dates["eta"] = ai_doc["eta"].strip()[:10]
+            if not dates["free_time_deadline"] and ai_doc.get("free_time_deadline"):
+                dates["free_time_deadline"] = ai_doc["free_time_deadline"].strip()[:10]
+                dates["deadline_source"] = "gemini_vision_recovered"
+                ai_filled_fields.append("free_time_deadline")
+            elif not dates["free_time_deadline"] and ai_doc.get("eta") and int(ai_doc.get("free_days") or 0) > 0:
+                try:
+                    eta_d = datetime.strptime(ai_doc["eta"][:10], "%Y-%m-%d").date()
+                    fd = int(ai_doc["free_days"])
+                    dates["free_days"] = fd
+                    dates["free_time_deadline"] = (eta_d + timedelta(days=fd)).isoformat()
+                    dates["deadline_source"] = f"gemini_eta_plus_{fd}d"
+                    ai_filled_fields.append("free_time_deadline")
+                except ValueError:
+                    pass
+            if not containers and ai_doc.get("containers"):
+                eq_default = (ai_doc.get("equipment_type") or "40HC").strip().upper()
+                recovered: list[dict[str, Any]] = []
+                for raw_cid in ai_doc["containers"]:
+                    iso = validate_iso6346(raw_cid)
+                    clean_id = iso.get("clean_id") or raw_cid.strip().upper()
+                    if len(clean_id) >= 4:
+                        recovered.append({
+                            "container_id": clean_id,
+                            "equipment_type": eq_default,
+                            "seal_no": None,
+                            "iso_valid": bool(iso["valid"]),
+                            "iso_reason": iso.get("reason") or "Recovered by Gemini AI & verified by ISO 6346",
+                            "watermark_repaired": False,
+                        })
+                if recovered:
+                    containers = recovered
+                    ai_filled_fields.append("containers")
 
     # If no valid ISO container found, create one exception record so compliance gate catches it
     if not containers:
@@ -450,6 +516,9 @@ def extract_maritime_document(
 
         if not vessel:
             failures.append("vessel_name: not detected in document")
+
+        if ai_filled_fields:
+            failures.append(f"HITL check: Gemini AI recovered {', '.join(ai_filled_fields)} — verify before dispatch")
 
         dl = dates["free_time_deadline"]
         d_left = days_remaining(dl)
@@ -502,6 +571,8 @@ def extract_maritime_document(
     return {
         "filename": filename,
         "page_count": page_count,
+        "extraction_mode": extraction_mode,
+        "ai_filled_fields": ai_filled_fields,
         "containers_detected": len(records),
         "vessel": vessel,
         "voyage": voyage,

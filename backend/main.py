@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -32,6 +33,7 @@ from backend.database import (
     init_db,
     log_event,
     row_to_event,
+    row_to_hitl_action,
     row_to_lead,
     row_to_shipment,
     utc_now,
@@ -46,7 +48,15 @@ from backend.extractor import (
     extract_maritime_document,
     validate_iso6346,
 )
+from backend.gemini_analyst import get_gemini_status
 from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
+from backend.invoice_auditor import (
+    SAMPLE_INVOICE_AUDIT_CSV,
+    audit_batch_invoices,
+    audit_demurrage_invoice,
+    render_cash_recovery_audit_pdf,
+    suggest_lead_pricing_quote,
+)
 from backend.lead_engine import (
     compose_linkedin_connect_note,
     enrich_lead_contact,
@@ -99,6 +109,23 @@ class ShipmentPatch(BaseModel):
     customs_status: str | None = None
     freight_hold: str | None = None
     clear_exceptions: bool = False
+
+
+class InvoiceAuditRequest(BaseModel):
+    container: str
+    pod: str = "Savannah (USSAV)"
+    equipment_type: str = "40HC"
+    discharge_or_avail_date: str
+    gate_out_or_return_date: str
+    contracted_free_days: int = 4
+    carrier_billed_usd: float
+    carrier_billed_days: int | None = None
+    exclude_weekends: bool = True
+    carrier_hold_days: int = 0
+    terminal_closed_days: int = 0
+    carrier: str = "MAERSK"
+    mbl: str = ""
+    shipment_id: str | None = None
 
 
 def _seed_initial_shipments_if_empty(workspace_id: str = "default") -> None:
@@ -279,10 +306,57 @@ def _seed_initial_shipments_if_empty(workspace_id: str = "default") -> None:
 
 
 def _insert_shipment_records(records: list[dict[str, Any]], workspace_id: str = "default") -> list[dict[str, Any]]:
+    """
+    Inserts extracted containers or threads updates directly onto an existing
+    matching container record in the same workspace to avoid duplicate rows.
+    """
     now = utc_now()
     saved: list[dict[str, Any]] = []
     with get_conn() as conn:
         for r in records:
+            existing_row = None
+            if r.get("container") and r["container"] != "MISSING_ID":
+                existing_row = conn.execute(
+                    "SELECT * FROM shipments WHERE workspace_id = ? AND container = ? LIMIT 1",
+                    (workspace_id, r["container"]),
+                ).fetchone()
+
+            if existing_row:
+                ex = row_to_shipment(existing_row)
+                rec_id = ex["id"]
+                vessel = r["vessel"] if r.get("vessel") and r["vessel"] != "UNASSIGNED VESSEL" else ex["vessel"]
+                voyage = r.get("voyage") or ex.get("voyage")
+                mbl = r.get("mbl") or ex.get("mbl")
+                hbl = r.get("hbl") or ex.get("hbl")
+                pol = r.get("pol") or ex.get("pol")
+                pod = r["pod"] if r.get("pod") and r["pod"] != "UNKNOWN POD" else ex["pod"]
+                eta = r.get("eta") or ex.get("eta")
+                deadline = r.get("deadline") or ex.get("deadline")
+                dl_source = r.get("deadline_source") if r.get("deadline") else ex.get("deadline_source", "explicit")
+                conn.execute(
+                    """
+                    UPDATE shipments
+                    SET vessel = ?, voyage = ?, mbl = ?, hbl = ?, pol = ?, pod = ?,
+                        eta = ?, deadline = ?, deadline_source = ?, days_left = ?,
+                        daily_tariff_usd = ?, accrued_exposure_usd = ?,
+                        status = ?, accuracy = ?, failures_json = ?, source_file = ?
+                    WHERE id = ? AND workspace_id = ?
+                    """,
+                    (
+                        vessel, voyage, mbl, hbl, pol, pod, eta, deadline, dl_source,
+                        r.get("days_left") if r.get("deadline") else ex.get("days_left"),
+                        r.get("daily_tariff_usd", ex.get("daily_tariff_usd", 245)),
+                        r.get("accrued_exposure_usd", ex.get("accrued_exposure_usd", 0)),
+                        r["status"], r.get("accuracy", 100), json.dumps(r.get("failures", [])),
+                        r.get("source_file") or ex.get("source_file"),
+                        rec_id, workspace_id,
+                    ),
+                )
+                r_copy = dict(r)
+                r_copy.update({"id": rec_id, "workspace_id": workspace_id, "created_at": ex["created_at"], "threaded_update": True})
+                saved.append(r_copy)
+                continue
+
             rec_id = r["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{r['id']}"
             conn.execute(
                 """
@@ -308,6 +382,7 @@ def _insert_shipment_records(records: list[dict[str, Any]], workspace_id: str = 
             r_copy["id"] = rec_id
             r_copy["workspace_id"] = workspace_id
             r_copy["created_at"] = now
+            r_copy["threaded_update"] = False
             saved.append(r_copy)
     return saved
 
@@ -386,6 +461,7 @@ def health(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
         "leads_count": l_count,
         "audit_events_count": e_count,
         "serper_live_enabled": bool(os.environ.get("SERPER_API_KEY")),
+        "gemini": get_gemini_status(),
         "linkedin_cookies_used": False,
         "inbox": get_inbox_config_status(),
         "tracking": get_tracking_provider_status(),
@@ -653,6 +729,194 @@ def whatsapp_chase(shipment_id: str, workspace_id: str = Depends(get_workspace_i
     return payload
 
 
+def _sync_hitl_actions_for_workspace(workspace_id: str) -> None:
+    """Generates pending Human-in-the-Loop action drafts for high-risk shipments."""
+    now = utc_now()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM shipments WHERE workspace_id = ? ORDER BY created_at DESC",
+            (workspace_id,),
+        ).fetchall()
+        for r in rows:
+            s = _enrich_shipment(row_to_shipment(r))
+            d_left = s.get("days_left")
+            customs = s.get("customs_status", "cleared")
+            hold = s.get("freight_hold", "released")
+
+            draft_type = None
+            recipient = ""
+            title = ""
+            subject = ""
+            body = ""
+            channel_url = ""
+            urgency = "high"
+
+            if s["status"] == "exception" or (d_left is not None and d_left < 0):
+                if customs != "cleared" or hold != "released":
+                    draft_type = "HOLD_ESCALATION"
+                    recipient = f"{s['carrier']} Release / Customs Broker"
+                    title = f"Resolve Hold blocking {s['container']}"
+                    subject = f"URGENT RELEASE ESCALATION — {s['container']} | MBL {s.get('mbl') or 'N/A'}"
+                    body = (
+                        f"Hi Team,\n\nContainer {s['container']} ({s['vessel']} @ {s['pod']}) has customs='{customs}' "
+                        f"and carrier release='{hold}'. Daily demurrage exposure is ${s['daily_tariff_usd']}/day.\n"
+                        f"Please confirm clearance/DO release immediately so drayage pickup can be scheduled."
+                    )
+                    channel_url = f"mailto:?subject={quote(subject)}&body={quote(body)}"
+                else:
+                    pkt = build_dispute_packet(s)
+                    draft_type = "OSRA_WAIVER_DISPUTE"
+                    recipient = f"{s['carrier']} Disputes Desk"
+                    title = f"Carrier Waiver / LFD Verification — {s['container']}"
+                    subject = pkt["subject"]
+                    body = pkt["body"]
+                    channel_url = f"mailto:?subject={quote(subject)}&body={quote(body)}"
+                urgency = "critical"
+            elif d_left is not None and d_left <= 3:
+                wa = build_whatsapp_chase_payload(s)
+                draft_type = "DRAYAGE_DISPATCH"
+                recipient = f"Drayage Dispatch ({s['pod'].split('(')[0].strip()})"
+                title = f"Dispatch Pickup ({d_left}d to LFD) — {s['container']}"
+                subject = f"Drayage Priority Dispatch — {s['container']}"
+                body = wa["message"]
+                channel_url = wa["whatsapp_url"]
+                urgency = "critical" if d_left <= 1 else "high"
+
+            if not draft_type:
+                continue
+
+            action_id = f"HITL-{workspace_id[:6].upper()}-{s['container']}-{draft_type}"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO hitl_actions (
+                    id, workspace_id, shipment_id, container, action_type, recipient,
+                    title, subject, draft_body, channel_url, urgency, exposure_usd, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    action_id, workspace_id, s["id"], s["container"], draft_type, recipient,
+                    title, subject, body, channel_url, urgency,
+                    int((s["daily_tariff_usd"] * 3) + s.get("accrued_exposure_usd", 0)),
+                    now,
+                ),
+            )
+
+
+@app.get("/api/hitl/actions")
+def list_hitl_actions(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    _sync_hitl_actions_for_workspace(workspace_id)
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM hitl_actions
+            WHERE workspace_id = ? AND status != 'dismissed'
+            ORDER BY CASE status WHEN 'pending' THEN 1 ELSE 2 END,
+                     CASE urgency WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END,
+                     created_at DESC
+            LIMIT 40
+            """,
+            (workspace_id,),
+        ).fetchall()
+    actions = [row_to_hitl_action(r) for r in rows]
+    pending_count = sum(1 for a in actions if a["status"] == "pending")
+    return {"actions": actions, "pending_count": pending_count}
+
+
+@app.post("/api/hitl/actions/{action_id}/approve")
+def approve_hitl_action(action_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM hitl_actions WHERE id = ? AND workspace_id = ?",
+            (action_id, workspace_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="HITL action not found")
+        conn.execute(
+            "UPDATE hitl_actions SET status = 'approved', approved_at = ? WHERE id = ? AND workspace_id = ?",
+            (now, action_id, workspace_id),
+        )
+        updated = row_to_hitl_action(
+            conn.execute("SELECT * FROM hitl_actions WHERE id = ?", (action_id,)).fetchone()
+        )
+    log_event(
+        "HITL_APPROVED",
+        f"Operator approved {updated['action_type']} for {updated['container']} -> {updated['recipient']}",
+        entity_id=updated.get("shipment_id") or action_id,
+        workspace_id=workspace_id,
+    )
+    return {"action": updated}
+
+
+@app.post("/api/hitl/actions/{action_id}/dismiss")
+def dismiss_hitl_action(action_id: str, workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE hitl_actions SET status = 'dismissed' WHERE id = ? AND workspace_id = ?",
+            (action_id, workspace_id),
+        )
+    return {"dismissed": action_id}
+
+
+@app.post("/api/shipments/audit-invoice")
+def audit_carrier_invoice(
+    req: InvoiceAuditRequest,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    try:
+        result = audit_demurrage_invoice(
+            container=req.container,
+            pod=req.pod,
+            equipment_type=req.equipment_type,
+            discharge_or_avail_date=req.discharge_or_avail_date,
+            gate_out_or_return_date=req.gate_out_or_return_date,
+            contracted_free_days=req.contracted_free_days,
+            carrier_billed_usd=req.carrier_billed_usd,
+            carrier_billed_days=req.carrier_billed_days,
+            exclude_weekends=req.exclude_weekends,
+            carrier_hold_days=req.carrier_hold_days,
+            terminal_closed_days=req.terminal_closed_days,
+            carrier=req.carrier,
+            mbl=req.mbl,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if result["verdict"] == "OVERCHARGE_DETECTED":
+        action_id = f"HITL-{workspace_id[:6].upper()}-{result['container']}-INVOICE_CREDIT"
+        now = utc_now()
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO hitl_actions (
+                    id, workspace_id, shipment_id, container, action_type, recipient,
+                    title, subject, draft_body, channel_url, urgency, exposure_usd, status, created_at
+                ) VALUES (?, ?, ?, ?, 'CARRIER_CREDIT_DISPUTE', ?, ?, ?, ?, ?, 'critical', ?, 'pending', ?)
+                """,
+                (
+                    action_id,
+                    workspace_id,
+                    req.shipment_id,
+                    result["container"],
+                    f"{result['carrier']} Billing Disputes",
+                    f"Recover ${result['overcharge_usd']:,.2f} Overcharge — {result['container']}",
+                    result["dispute_subject"],
+                    result["dispute_body"],
+                    f"mailto:?subject={quote(result['dispute_subject'])}&body={quote(result['dispute_body'])}",
+                    round(result["overcharge_usd"]),
+                    now,
+                ),
+            )
+    log_event(
+        "INVOICE_AUDITED",
+        f"Audited D&D invoice for {result['container']}: billed ${result['carrier_billed_usd']:,.2f} vs rightful ${result['rightful_usd']:,.2f} ({result['verdict']})",
+        entity_id=req.shipment_id or result["container"],
+        metadata={"overcharge_usd": result["overcharge_usd"]},
+        workspace_id=workspace_id,
+    )
+    return result
+
+
 # ── Batch ZIP 7-Day Historical Leakage Audit Endpoints ──
 @app.post("/api/audit/batch")
 async def batch_audit_zip(
@@ -704,6 +968,63 @@ def demo_batch_audit_pdf(client_name: str = "Demo Freight Forwarder", workspace_
     )
 
 
+@app.get("/api/audit/sample-invoices.csv")
+def sample_invoices_csv() -> Response:
+    return Response(
+        content=SAMPLE_INVOICE_AUDIT_CSV,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="sample_carrier_invoices.csv"'},
+    )
+
+
+@app.post("/api/audit/invoices-batch")
+async def batch_audit_invoices_json(
+    file: UploadFile = File(...),
+    client_name: str = Form(default="Prospective Maritime Client"),
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty spreadsheet uploaded")
+    try:
+        audit = audit_batch_invoices(file.filename or "invoices.csv", raw, client_name=client_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log_event(
+        "INVOICE_BATCH_AUDITED",
+        f"Batch-audited {audit['invoices_audited']} D&D bills for {client_name}: ${audit['total_overcharge_usd']:,.2f} recoverable",
+        workspace_id=workspace_id,
+    )
+    return audit
+
+
+@app.post("/api/audit/invoices-batch-pdf")
+async def batch_audit_invoices_pdf(
+    file: UploadFile = File(...),
+    client_name: str = Form(default="Prospective Maritime Client"),
+    workspace_id: str = Depends(get_workspace_id),
+) -> Response:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty spreadsheet uploaded")
+    try:
+        audit = audit_batch_invoices(file.filename or "invoices.csv", raw, client_name=client_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    pdf_bytes = render_cash_recovery_audit_pdf(audit)
+    log_event(
+        "INVOICE_RECOVERY_PDF",
+        f"Exported Cash-Recovery Audit PDF for {client_name} (${audit['total_overcharge_usd']:,.2f})",
+        workspace_id=workspace_id,
+    )
+    safe_client = re.sub(r"[^A-Za-z0-9_\-]", "_", client_name)[:30] or "Client"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="Cash_Recovery_Audit_{safe_client}.pdf"'},
+    )
+
+
 # ── Live Shared-Inbox Auto-Ingestion Endpoints ──
 @app.get("/api/inbox/status")
 def inbox_status() -> dict[str, Any]:
@@ -728,12 +1049,111 @@ async def inbox_sync(workspace_id: str = Depends(get_workspace_id)) -> dict[str,
     }
 
 
+def _upsert_lead(conn: Any, lead: dict[str, Any], workspace_id: str, now: str) -> str:
+    lead_id = lead["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{lead['id']}"
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO leads (
+            id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
+            category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
+            decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
+            whatsapp_link, email, website, outreach_linkedin_dm, linkedin_connect_note,
+            outreach_whatsapp_msg, demo_url, status, source_mode,
+            verdict, mx_valid, maritime_verified, buying_signals_json, reject_reason,
+            operator_type, estimated_size, pain_thesis, recommended_channel,
+            cold_email_subject, cold_email_body, ai_verified
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
+            lead["country"], lead["port_hub"], lead["category"], lead["headcount_est"],
+            lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead.get("icp_reasons", [])),
+            lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
+            lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
+            lead.get("website", ""), lead["outreach_linkedin_dm"], lead.get("linkedin_connect_note", ""),
+            lead["outreach_whatsapp_msg"], lead["demo_url"], lead.get("status", "new"),
+            lead.get("source_mode", "curated_port_registry"),
+            lead.get("verdict", "NEEDS_REVIEW"),
+            1 if lead.get("mx_valid") else 0,
+            1 if lead.get("maritime_verified") else 0,
+            json.dumps(lead.get("buying_signals", [])),
+            lead.get("reject_reason", ""),
+            lead.get("operator_type", ""),
+            lead.get("estimated_size", ""),
+            lead.get("pain_thesis", ""),
+            lead.get("recommended_channel", "LINKEDIN_FIRST"),
+            lead.get("cold_email_subject", ""),
+            lead.get("cold_email_body", ""),
+            1 if lead.get("ai_verified") else 0,
+        ),
+    )
+    lead["id"] = lead_id
+    return lead_id
+
+
+def _apply_enrichment_to_db(conn: Any, lead_id: str, workspace_id: str, res: dict[str, Any], auto_archive_rejected: bool = True) -> None:
+    next_status_sql = ", status = 'archived'" if (auto_archive_rejected and res.get("verdict") == "REJECTED") else ""
+    conn.execute(
+        f"""
+        UPDATE leads
+        SET decision_maker_name = COALESCE(NULLIF(?, ''), decision_maker_name),
+            decision_maker_role = COALESCE(NULLIF(?, ''), decision_maker_role),
+            company_name = COALESCE(NULLIF(?, ''), company_name),
+            website = ?, whatsapp_number = ?, whatsapp_link = ?, email = ?,
+            mx_valid = ?, maritime_verified = ?, buying_signals_json = ?,
+            verdict = ?, icp_score = ?, reject_reason = ?,
+            operator_type = ?, estimated_size = ?, pain_thesis = ?,
+            recommended_channel = ?, ai_verified = ?,
+            linkedin_connect_note = COALESCE(NULLIF(?, ''), linkedin_connect_note),
+            outreach_linkedin_dm = COALESCE(NULLIF(?, ''), outreach_linkedin_dm),
+            outreach_whatsapp_msg = COALESCE(NULLIF(?, ''), outreach_whatsapp_msg),
+            cold_email_subject = COALESCE(NULLIF(?, ''), cold_email_subject),
+            cold_email_body = COALESCE(NULLIF(?, ''), cold_email_body)
+            {next_status_sql}
+        WHERE id = ? AND workspace_id = ?
+        """,
+        (
+            res.get("decision_maker_name", ""),
+            res.get("decision_maker_role", ""),
+            res.get("company_name", ""),
+            res.get("website", ""),
+            res.get("whatsapp_number", ""),
+            res.get("whatsapp_link", ""),
+            res.get("email", ""),
+            1 if res.get("mx_valid") else 0,
+            1 if res.get("maritime_verified") else 0,
+            json.dumps(res.get("buying_signals", [])),
+            res.get("verdict", "NEEDS_REVIEW"),
+            res.get("icp_score", 60),
+            res.get("reject_reason", ""),
+            res.get("operator_type", ""),
+            res.get("estimated_size", ""),
+            res.get("pain_thesis", ""),
+            res.get("recommended_channel", "LINKEDIN_FIRST"),
+            1 if res.get("ai_verified") else 0,
+            res.get("linkedin_connect_note", ""),
+            res.get("outreach_linkedin_dm", ""),
+            res.get("outreach_whatsapp_msg", ""),
+            res.get("cold_email_subject", ""),
+            res.get("cold_email_body", ""),
+            lead_id,
+            workspace_id,
+        ),
+    )
+
+
 # ── Cookie-Free Daily Lead Engine Endpoints ──
 @app.get("/api/leads")
 def list_leads(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM leads WHERE workspace_id = ? ORDER BY batch_date DESC, icp_score DESC", (workspace_id,)
+            """
+            SELECT * FROM leads
+            WHERE workspace_id = ?
+            ORDER BY CASE verdict WHEN 'AUTO_SEND_READY' THEN 1 WHEN 'LINKEDIN_READY' THEN 2 WHEN 'NEEDS_REVIEW' THEN 3 ELSE 4 END,
+                     icp_score DESC, batch_date DESC
+            """,
+            (workspace_id,),
         ).fetchall()
     leads = []
     for r in rows:
@@ -745,6 +1165,12 @@ def list_leads(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
                 lead.get("port_hub", ""),
                 max_chars=200,
             )
+        lead["suggested_quote"] = suggest_lead_pricing_quote(
+            region=lead.get("region"),
+            estimated_size=lead.get("estimated_size"),
+            operator_type=lead.get("operator_type"),
+            icp_score=lead.get("icp_score") or 80,
+        )
         leads.append(lead)
     return {"leads": leads, "total": len(leads)}
 
@@ -756,26 +1182,26 @@ def export_leads_csv(workspace_id: str = Depends(get_workspace_id)) -> Response:
 
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM leads WHERE workspace_id = ? AND status != 'archived' ORDER BY batch_date DESC, icp_score DESC",
+            "SELECT * FROM leads WHERE workspace_id = ? AND status != 'archived' AND verdict != 'REJECTED' ORDER BY icp_score DESC",
             (workspace_id,),
         ).fetchall()
     leads = [row_to_lead(r) for r in rows]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
-        "Batch Date", "Region", "Port Hub", "Company", "Decision Maker", "Role",
-        "ICP Score", "LinkedIn URL", "Phone / WhatsApp", "Email", "Website",
-        "Status", "LinkedIn Connect Note (<=200c)", "LinkedIn Follow-up DM", "WhatsApp Script",
+        "Verdict", "ICP Score", "Batch Date", "Region", "Port Hub", "Company", "Operator Type",
+        "Decision Maker", "Role", "LinkedIn URL", "Phone / WhatsApp", "Email", "MX Valid",
+        "Website", "Pain Thesis", "Status", "LinkedIn Connect Note (<=200c)", "LinkedIn Follow-up DM", "WhatsApp Script",
     ])
     for l in leads:
         note = l.get("linkedin_connect_note") or compose_linkedin_connect_note(
             l.get("decision_maker_name", ""), l.get("company_name", ""), l.get("port_hub", ""), 200
         )
         writer.writerow([
-            l["batch_date"], l["region"], l["port_hub"], l["company_name"],
-            l["decision_maker_name"], l["decision_maker_role"], l["icp_score"],
-            l["linkedin_url"], l.get("whatsapp_number", ""), l.get("email", ""),
-            l.get("website", ""), l["status"], note, l["outreach_linkedin_dm"], l["outreach_whatsapp_msg"],
+            l.get("verdict", ""), l["icp_score"], l["batch_date"], l["region"], l["port_hub"], l["company_name"],
+            l.get("operator_type", ""), l["decision_maker_name"], l["decision_maker_role"],
+            l["linkedin_url"], l.get("whatsapp_number", ""), l.get("email", ""), l.get("mx_valid", False),
+            l.get("website", ""), l.get("pain_thesis", ""), l["status"], note, l["outreach_linkedin_dm"], l["outreach_whatsapp_msg"],
         ])
     return Response(
         content=buf.getvalue().encode("utf-8-sig"),
@@ -790,7 +1216,7 @@ async def generate_leads_stream(
     count: int = 15,
     workspace_id: str = Depends(get_workspace_id),
 ) -> StreamingResponse:
-    """Server-Sent Events endpoint streaming live progress (x/15 extracted) + each lead as found."""
+    """Server-Sent Events endpoint streaming live progress (x/15 extracted) + each verified lead."""
     target = max(1, min(25, count))
     region_list = [r.strip() for r in regions.split(",") if r.strip()] or ["All"]
 
@@ -808,35 +1234,13 @@ async def generate_leads_stream(
             if ev["type"] == "lead":
                 lead = ev["lead"]
                 now = utc_now()
-                lead_id = lead["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{lead['id']}"
-                lead["id"] = lead_id
                 with get_conn() as conn:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO leads (
-                            id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
-                            category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
-                            decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
-                            whatsapp_link, email, website, outreach_linkedin_dm, linkedin_connect_note,
-                            outreach_whatsapp_msg, demo_url, status, source_mode
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
-                            lead["country"], lead["port_hub"], lead["category"], lead["headcount_est"],
-                            lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
-                            lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
-                            lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
-                            lead.get("website", ""), lead["outreach_linkedin_dm"], lead.get("linkedin_connect_note", ""),
-                            lead["outreach_whatsapp_msg"], lead["demo_url"], lead.get("status", "new"),
-                            lead.get("source_mode", "curated_port_registry"),
-                        ),
-                    )
+                    _upsert_lead(conn, lead, workspace_id, now)
                 saved_count += 1
             elif ev["type"] == "done" and saved_count > 0:
                 log_event(
                     "LEADS_GENERATED",
-                    f"Streamed {saved_count} fresh maritime prospects across {', '.join(region_list)}",
+                    f"Streamed {saved_count} Gemini-verified maritime prospects across {', '.join(region_list)}",
                     metadata={"count": saved_count, "regions": region_list},
                     workspace_id=workspace_id,
                 )
@@ -868,36 +1272,68 @@ async def generate_daily_leads_endpoint(
     now = utc_now()
     with get_conn() as conn:
         for lead in generated:
-            lead_id = lead["id"] if workspace_id == "default" else f"{workspace_id[:6].upper()}-{lead['id']}"
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO leads (
-                    id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
-                    category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
-                    decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
-                    whatsapp_link, email, website, outreach_linkedin_dm, linkedin_connect_note,
-                    outreach_whatsapp_msg, demo_url, status, source_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
-                    lead["country"], lead["port_hub"], lead["category"], lead["headcount_est"],
-                    lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
-                    lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
-                    lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
-                    lead.get("website", ""), lead["outreach_linkedin_dm"], lead.get("linkedin_connect_note", ""),
-                    lead["outreach_whatsapp_msg"], lead["demo_url"], lead.get("status", "new"),
-                    lead.get("source_mode", "curated_port_registry"),
-                ),
-            )
-            lead["id"] = lead_id
+            _upsert_lead(conn, lead, workspace_id, now)
     log_event(
         "LEADS_GENERATED",
-        f"Generated {len(generated)} fresh cookie-free maritime prospects across {', '.join(req.regions)}",
+        f"Generated {len(generated)} Gemini-verified maritime prospects across {', '.join(req.regions)}",
         metadata={"count": len(generated), "regions": req.regions},
         workspace_id=workspace_id,
     )
     return {"generated_count": len(generated), "leads": generated}
+
+
+@app.post("/api/leads/reverify-all")
+async def reverify_all_leads(
+    limit: int = 30,
+    workspace_id: str = Depends(get_workspace_id),
+) -> dict[str, Any]:
+    """Audits existing leads through Gemini 3.8 Flash + Website + DNS MX verification."""
+    import asyncio
+
+    cap = max(1, min(100, limit))
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM leads
+            WHERE workspace_id = ? AND status != 'archived'
+              AND (ai_verified = 0 OR verdict = 'NEEDS_REVIEW')
+            ORDER BY icp_score DESC
+            LIMIT ?
+            """,
+            (workspace_id, cap),
+        ).fetchall()
+    targets = [row_to_lead(r) for r in rows]
+    if not targets:
+        return {"audited": 0, "ready": 0, "rejected": 0, "message": "All active leads are already AI-verified."}
+
+    results = await asyncio.gather(*(enrich_lead_contact(l, use_gemini=True) for l in targets), return_exceptions=True)
+    ready = 0
+    rejected = 0
+    auto_email = 0
+    with get_conn() as conn:
+        for lead, res in zip(targets, results):
+            if isinstance(res, Exception):
+                continue
+            _apply_enrichment_to_db(conn, lead["id"], workspace_id, res, auto_archive_rejected=True)
+            v = res.get("verdict")
+            if v == "REJECTED":
+                rejected += 1
+            elif v in {"AUTO_SEND_READY", "LINKEDIN_READY"}:
+                ready += 1
+                if v == "AUTO_SEND_READY":
+                    auto_email += 1
+    log_event(
+        "LEADS_AI_AUDITED",
+        f"Audited {len(targets)} leads: {ready} Ready ({auto_email} Email+LI), {rejected} Rejected",
+        workspace_id=workspace_id,
+    )
+    return {
+        "audited": len(targets),
+        "ready": ready,
+        "auto_email_ready": auto_email,
+        "rejected": rejected,
+        "message": f"Audited {len(targets)} leads → {ready} Ready to Message ({auto_email} with MX email), {rejected} Rejected & hidden.",
+    }
 
 
 @app.post("/api/leads/enrich-batch")
@@ -913,8 +1349,8 @@ async def enrich_leads_batch(
             rows = conn.execute(
                 """
                 SELECT * FROM leads
-                WHERE workspace_id = ? AND status != 'archived'
-                  AND (email IS NULL OR email = '')
+                WHERE workspace_id = ? AND status != 'archived' AND verdict != 'REJECTED'
+                  AND (email IS NULL OR email = '' OR ai_verified = 0)
                   AND region = ?
                 ORDER BY icp_score DESC
                 LIMIT ?
@@ -925,8 +1361,8 @@ async def enrich_leads_batch(
             rows = conn.execute(
                 """
                 SELECT * FROM leads
-                WHERE workspace_id = ? AND status != 'archived'
-                  AND (email IS NULL OR email = '')
+                WHERE workspace_id = ? AND status != 'archived' AND verdict != 'REJECTED'
+                  AND (email IS NULL OR email = '' OR ai_verified = 0)
                 ORDER BY icp_score DESC
                 LIMIT ?
                 """,
@@ -934,9 +1370,9 @@ async def enrich_leads_batch(
             ).fetchall()
     targets = [row_to_lead(r) for r in rows]
     if not targets:
-        return {"scanned": 0, "emails_found": 0, "phones_found": 0, "message": "All active leads already checked."}
+        return {"scanned": 0, "emails_found": 0, "phones_found": 0, "message": "All active leads already verified."}
 
-    results = await asyncio.gather(*(enrich_lead_contact(l) for l in targets), return_exceptions=True)
+    results = await asyncio.gather(*(enrich_lead_contact(l, use_gemini=True) for l in targets), return_exceptions=True)
     emails_found = 0
     phones_found = 0
     with get_conn() as conn:
@@ -947,28 +1383,17 @@ async def enrich_leads_batch(
                 emails_found += 1
             if res.get("whatsapp_number"):
                 phones_found += 1
-            conn.execute(
-                """
-                UPDATE leads
-                SET website = ?, whatsapp_number = ?, whatsapp_link = ?, email = ?
-                WHERE id = ? AND workspace_id = ?
-                """,
-                (
-                    res["website"], res["whatsapp_number"],
-                    res["whatsapp_link"], res["email"],
-                    lead["id"], workspace_id,
-                ),
-            )
+            _apply_enrichment_to_db(conn, lead["id"], workspace_id, res, auto_archive_rejected=True)
     log_event(
         "BATCH_ENRICHED",
-        f"Scanned {len(targets)} companies → {emails_found} email(s), {phones_found} phone(s)",
+        f"Gemini-verified {len(targets)} leads → {emails_found} MX-valid email(s), {phones_found} phone(s)",
         workspace_id=workspace_id,
     )
     return {
         "scanned": len(targets),
         "emails_found": emails_found,
         "phones_found": phones_found,
-        "message": f"Scanned {len(targets)} companies: found {emails_found} email(s) & {phones_found} phone(s).",
+        "message": f"Verified {len(targets)} companies: {emails_found} MX-valid email(s) & {phones_found} phone(s).",
     }
 
 
@@ -978,7 +1403,7 @@ def outreach_status(workspace_id: str = Depends(get_workspace_id)) -> dict[str, 
         ready = conn.execute(
             """
             SELECT COUNT(*) FROM leads
-            WHERE workspace_id = ? AND status != 'archived'
+            WHERE workspace_id = ? AND status != 'archived' AND COALESCE(verdict, 'NEEDS_REVIEW') != 'REJECTED'
               AND (emailed_at IS NULL OR emailed_at = '')
               AND COALESCE(unsubscribed, 0) = 0
               AND email IS NOT NULL AND email != ''
@@ -1020,27 +1445,14 @@ async def enrich_lead_endpoint(
             raise HTTPException(status_code=404, detail="Lead not found")
         lead = row_to_lead(row)
 
-    enriched = await enrich_lead_contact(lead)
-    if enriched["enriched"]:
-        with get_conn() as conn:
-            conn.execute(
-                """
-                UPDATE leads
-                SET website = ?, whatsapp_number = ?, whatsapp_link = ?, email = ?
-                WHERE id = ? AND workspace_id = ?
-                """,
-                (
-                    enriched["website"], enriched["whatsapp_number"],
-                    enriched["whatsapp_link"], enriched["email"],
-                    lead_id, workspace_id,
-                ),
-            )
-            updated = row_to_lead(
-                conn.execute("SELECT * FROM leads WHERE id = ? AND workspace_id = ?", (lead_id, workspace_id)).fetchone()
-            )
-        log_event("LEAD_ENRICHED", f"Enriched public contact info for {updated['company_name']}", entity_id=lead_id, workspace_id=workspace_id)
-        return {"enriched": True, "message": enriched["message"], "lead": updated}
-    return {"enriched": False, "message": enriched["message"], "lead": lead}
+    enriched = await enrich_lead_contact(lead, use_gemini=True)
+    with get_conn() as conn:
+        _apply_enrichment_to_db(conn, lead_id, workspace_id, enriched, auto_archive_rejected=False)
+        updated = row_to_lead(
+            conn.execute("SELECT * FROM leads WHERE id = ? AND workspace_id = ?", (lead_id, workspace_id)).fetchone()
+        )
+    log_event("LEAD_ENRICHED", f"Gemini-verified {updated['company_name']} [{updated.get('verdict')}]", entity_id=lead_id, workspace_id=workspace_id)
+    return {"enriched": True, "message": enriched["message"], "lead": updated}
 
 
 @app.patch("/api/leads/{lead_id}/status")

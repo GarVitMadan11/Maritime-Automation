@@ -102,13 +102,19 @@ def init_db() -> None:
                 outreach_whatsapp_msg TEXT NOT NULL,
                 demo_url TEXT NOT NULL,
                 status TEXT DEFAULT 'new',
-                source_mode TEXT DEFAULT 'registry'
                 source_mode TEXT DEFAULT 'registry',
                 verdict TEXT DEFAULT 'NEEDS_REVIEW',
                 mx_valid INTEGER NOT NULL DEFAULT 0,
                 maritime_verified INTEGER NOT NULL DEFAULT 0,
                 buying_signals_json TEXT DEFAULT '[]',
-                reject_reason TEXT DEFAULT ''
+                reject_reason TEXT DEFAULT '',
+                operator_type TEXT DEFAULT '',
+                estimated_size TEXT DEFAULT '',
+                pain_thesis TEXT DEFAULT '',
+                recommended_channel TEXT DEFAULT 'LINKEDIN_FIRST',
+                cold_email_subject TEXT DEFAULT '',
+                cold_email_body TEXT DEFAULT '',
+                ai_verified INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -119,6 +125,24 @@ def init_db() -> None:
                 entity_id TEXT,
                 summary TEXT NOT NULL,
                 metadata_json TEXT DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS hitl_actions (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'default',
+                shipment_id TEXT,
+                container TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subject TEXT DEFAULT '',
+                draft_body TEXT NOT NULL,
+                channel_url TEXT DEFAULT '',
+                urgency TEXT DEFAULT 'high',
+                exposure_usd INTEGER DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                approved_at TEXT
             );
             """
         )
@@ -133,6 +157,13 @@ def init_db() -> None:
         _ensure_column(conn, "leads", "maritime_verified", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "leads", "buying_signals_json", "TEXT DEFAULT '[]'")
         _ensure_column(conn, "leads", "reject_reason", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "operator_type", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "estimated_size", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "pain_thesis", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "recommended_channel", "TEXT DEFAULT 'LINKEDIN_FIRST'")
+        _ensure_column(conn, "leads", "cold_email_subject", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "cold_email_body", "TEXT DEFAULT ''")
+        _ensure_column(conn, "leads", "ai_verified", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "audit_events", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
 
 
@@ -162,6 +193,7 @@ def row_to_lead(row: sqlite3.Row) -> dict[str, Any]:
     d["buying_signals"] = json.loads(d.pop("buying_signals_json", "[]") or "[]")
     d["mx_valid"] = bool(d.get("mx_valid", 0))
     d["maritime_verified"] = bool(d.get("maritime_verified", 0))
+    d["ai_verified"] = bool(d.get("ai_verified", 0))
     return d
 
 
@@ -169,3 +201,7 @@ def row_to_event(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["metadata"] = json.loads(d.pop("metadata_json", "{}") or "{}")
     return d
+
+
+def row_to_hitl_action(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
