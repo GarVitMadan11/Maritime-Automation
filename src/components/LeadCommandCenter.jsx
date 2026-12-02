@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../api/client.js'
 
 const REGIONS = ['All', 'US', 'UK', 'Europe', 'Australia', 'Gulf', 'South America', 'India']
-const STATUS_OPTIONS = ['new', 'contacted', 'replied', 'audit_booked', 'archived']
+const STATUS_OPTIONS = ['new', 'connect_sent', 'accepted', 'contacted', 'replied', 'audit_booked', 'archived']
 
 export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh }) {
   const [selectedRegion, setSelectedRegion] = useState('All')
@@ -10,6 +10,7 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
   const [copiedId, setCopiedId] = useState(null)
   const [enrichingId, setEnrichingId] = useState(null)
   const [enrichNotice, setEnrichNotice] = useState({})
+  const [msgTabById, setMsgTabById] = useState({})
   const [streamState, setStreamState] = useState({ running: false, extracted: 0, target: 15, message: '' })
   const [batchEnriching, setBatchEnriching] = useState(false)
   const [batchEnrichMsg, setBatchEnrichMsg] = useState('')
@@ -360,10 +361,42 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
                 <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>{enrichNotice[lead.id]}</div>
               )}
 
-              {/* Outreach Message Preview */}
-              <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '9px 11px', fontSize: 12, color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
-                {lead.outreach_linkedin_dm}
-              </div>
+              {/* 2-Step LinkedIn Outreach Preview: Step 1 Connect Note (<=200 chars) | Step 2 Follow-up DM */}
+              {(() => {
+                const activeMsgTab = msgTabById[lead.id] || (lead.status === 'accepted' ? 'dm' : 'note')
+                const connectNote = lead.linkedin_connect_note || ''
+                const displayMsg = activeMsgTab === 'note' ? connectNote : lead.outreach_linkedin_dm
+                return (
+                  <div style={{ background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 7 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button
+                          type="button"
+                          onClick={() => setMsgTabById((p) => ({ ...p, [lead.id]: 'note' }))}
+                          className={activeMsgTab === 'note' ? 'btn-secondary' : 'btn-ghost'}
+                          style={{ padding: '3px 8px', fontSize: 10.5, borderColor: activeMsgTab === 'note' ? 'var(--brass-border)' : 'transparent' }}
+                        >
+                          1. Connect Note ({connectNote.length}/200)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMsgTabById((p) => ({ ...p, [lead.id]: 'dm' }))}
+                          className={activeMsgTab === 'dm' ? 'btn-secondary' : 'btn-ghost'}
+                          style={{ padding: '3px 8px', fontSize: 10.5, borderColor: activeMsgTab === 'dm' ? 'var(--brass-border)' : 'transparent' }}
+                        >
+                          2. After-Accept DM
+                        </button>
+                      </div>
+                      <span style={{ fontSize: 10, color: connectNote.length <= 200 ? 'var(--status-ok)' : 'var(--status-alert)' }}>
+                        {activeMsgTab === 'note' ? 'Fits Add a Note' : 'After Accept'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
+                      {displayMsg}
+                    </div>
+                  </div>
+                )
+              })()}
 
               {/* Action Row */}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, alignItems: 'center' }}>
@@ -377,6 +410,24 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
                   <i className="ti ti-brand-linkedin" aria-hidden="true" />
                   Open LinkedIn
                 </a>
+
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => copyText(`note-${lead.id}`, lead.linkedin_connect_note || '')}
+                  style={{ padding: '5px 9px', fontSize: 11.5 }}
+                >
+                  {copiedId === `note-${lead.id}` ? 'Copied Note!' : 'Copy Connect Note'}
+                </button>
+
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => copyText(`li-${lead.id}`, lead.outreach_linkedin_dm)}
+                  style={{ fontSize: 11.5 }}
+                >
+                  {copiedId === `li-${lead.id}` ? 'Copied DM!' : 'Copy Follow-up DM'}
+                </button>
 
                 {lead.whatsapp_number && lead.whatsapp_number.replace(/\D/g, '').length >= 9 && (
                   <a
@@ -399,15 +450,6 @@ export function LeadCommandCenter({ leads, serperLive, onUpdateStatus, onRefresh
                   style={{ padding: '5px 9px', fontSize: 11.5 }}
                 >
                   {enrichingId === lead.id ? 'Finding...' : 'Find Site & Phone'}
-                </button>
-
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => copyText(`li-${lead.id}`, lead.outreach_linkedin_dm)}
-                  style={{ fontSize: 11.5 }}
-                >
-                  {copiedId === `li-${lead.id}` ? 'Copied DM' : 'Copy DM'}
                 </button>
 
                 <button

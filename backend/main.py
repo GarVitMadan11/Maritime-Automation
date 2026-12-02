@@ -47,7 +47,12 @@ from backend.extractor import (
     validate_iso6346,
 )
 from backend.inbox_worker import get_inbox_config_status, sync_inbox_now
-from backend.lead_engine import enrich_lead_contact, generate_daily_maritime_leads, stream_daily_maritime_leads
+from backend.lead_engine import (
+    compose_linkedin_connect_note,
+    enrich_lead_contact,
+    generate_daily_maritime_leads,
+    stream_daily_maritime_leads,
+)
 from backend.maritime_routing import build_routes_geojson
 from backend.tariffs import calculate_regional_tariff
 from backend.tracking_connector import fetch_live_container_status, get_tracking_provider_status
@@ -730,7 +735,17 @@ def list_leads(workspace_id: str = Depends(get_workspace_id)) -> dict[str, Any]:
         rows = conn.execute(
             "SELECT * FROM leads WHERE workspace_id = ? ORDER BY batch_date DESC, icp_score DESC", (workspace_id,)
         ).fetchall()
-    leads = [row_to_lead(r) for r in rows]
+    leads = []
+    for r in rows:
+        lead = row_to_lead(r)
+        if not lead.get("linkedin_connect_note"):
+            lead["linkedin_connect_note"] = compose_linkedin_connect_note(
+                lead.get("decision_maker_name", ""),
+                lead.get("company_name", ""),
+                lead.get("port_hub", ""),
+                max_chars=200,
+            )
+        leads.append(lead)
     return {"leads": leads, "total": len(leads)}
 
 
@@ -750,14 +765,17 @@ def export_leads_csv(workspace_id: str = Depends(get_workspace_id)) -> Response:
     writer.writerow([
         "Batch Date", "Region", "Port Hub", "Company", "Decision Maker", "Role",
         "ICP Score", "LinkedIn URL", "Phone / WhatsApp", "Email", "Website",
-        "Status", "LinkedIn DM", "WhatsApp Script",
+        "Status", "LinkedIn Connect Note (<=200c)", "LinkedIn Follow-up DM", "WhatsApp Script",
     ])
     for l in leads:
+        note = l.get("linkedin_connect_note") or compose_linkedin_connect_note(
+            l.get("decision_maker_name", ""), l.get("company_name", ""), l.get("port_hub", ""), 200
+        )
         writer.writerow([
             l["batch_date"], l["region"], l["port_hub"], l["company_name"],
             l["decision_maker_name"], l["decision_maker_role"], l["icp_score"],
             l["linkedin_url"], l.get("whatsapp_number", ""), l.get("email", ""),
-            l.get("website", ""), l["status"], l["outreach_linkedin_dm"], l["outreach_whatsapp_msg"],
+            l.get("website", ""), l["status"], note, l["outreach_linkedin_dm"], l["outreach_whatsapp_msg"],
         ])
     return Response(
         content=buf.getvalue().encode("utf-8-sig"),
@@ -799,9 +817,9 @@ async def generate_leads_stream(
                             id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
                             category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
                             decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
-                            whatsapp_link, email, website, outreach_linkedin_dm, outreach_whatsapp_msg,
-                            demo_url, status, source_mode
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            whatsapp_link, email, website, outreach_linkedin_dm, linkedin_connect_note,
+                            outreach_whatsapp_msg, demo_url, status, source_mode
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
@@ -809,8 +827,9 @@ async def generate_leads_stream(
                             lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
                             lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
                             lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
-                            lead.get("website", ""), lead["outreach_linkedin_dm"], lead["outreach_whatsapp_msg"],
-                            lead["demo_url"], lead.get("status", "new"), lead.get("source_mode", "curated_port_registry"),
+                            lead.get("website", ""), lead["outreach_linkedin_dm"], lead.get("linkedin_connect_note", ""),
+                            lead["outreach_whatsapp_msg"], lead["demo_url"], lead.get("status", "new"),
+                            lead.get("source_mode", "curated_port_registry"),
                         ),
                     )
                 saved_count += 1
@@ -856,9 +875,9 @@ async def generate_daily_leads_endpoint(
                     id, workspace_id, batch_date, created_at, company_name, region, country, port_hub,
                     category, headcount_est, monthly_teu_est, icp_score, icp_reasons_json,
                     decision_maker_name, decision_maker_role, linkedin_url, whatsapp_number,
-                    whatsapp_link, email, website, outreach_linkedin_dm, outreach_whatsapp_msg,
-                    demo_url, status, source_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    whatsapp_link, email, website, outreach_linkedin_dm, linkedin_connect_note,
+                    outreach_whatsapp_msg, demo_url, status, source_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lead_id, workspace_id, lead["batch_date"], now, lead["company_name"], lead["region"],
@@ -866,8 +885,9 @@ async def generate_daily_leads_endpoint(
                     lead["monthly_teu_est"], lead["icp_score"], json.dumps(lead["icp_reasons"]),
                     lead["decision_maker_name"], lead["decision_maker_role"], lead["linkedin_url"],
                     lead.get("whatsapp_number", ""), lead.get("whatsapp_link", ""), lead.get("email", ""),
-                    lead.get("website", ""), lead["outreach_linkedin_dm"], lead["outreach_whatsapp_msg"],
-                    lead["demo_url"], lead.get("status", "new"), lead.get("source_mode", "curated_port_registry"),
+                    lead.get("website", ""), lead["outreach_linkedin_dm"], lead.get("linkedin_connect_note", ""),
+                    lead["outreach_whatsapp_msg"], lead["demo_url"], lead.get("status", "new"),
+                    lead.get("source_mode", "curated_port_registry"),
                 ),
             )
             lead["id"] = lead_id
@@ -1029,7 +1049,7 @@ def update_lead_status(
     body: LeadStatusUpdate,
     workspace_id: str = Depends(get_workspace_id),
 ) -> dict[str, Any]:
-    allowed = {"new", "contacted", "replied", "audit_booked", "archived"}
+    allowed = {"new", "connect_sent", "accepted", "contacted", "replied", "audit_booked", "archived"}
     if body.status not in allowed:
         raise HTTPException(status_code=400, detail=f"Status must be one of {sorted(allowed)}")
     with get_conn() as conn:

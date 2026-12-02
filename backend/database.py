@@ -98,10 +98,17 @@ def init_db() -> None:
                 email TEXT,
                 website TEXT,
                 outreach_linkedin_dm TEXT NOT NULL,
+                linkedin_connect_note TEXT DEFAULT '',
                 outreach_whatsapp_msg TEXT NOT NULL,
                 demo_url TEXT NOT NULL,
                 status TEXT DEFAULT 'new',
                 source_mode TEXT DEFAULT 'registry'
+                source_mode TEXT DEFAULT 'registry',
+                verdict TEXT DEFAULT 'NEEDS_REVIEW',
+                mx_valid INTEGER NOT NULL DEFAULT 0,
+                maritime_verified INTEGER NOT NULL DEFAULT 0,
+                buying_signals_json TEXT DEFAULT '[]',
+                reject_reason TEXT DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -118,8 +125,14 @@ def init_db() -> None:
         # Safe migrations for pre-existing local SQLite databases
         _ensure_column(conn, "shipments", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
         _ensure_column(conn, "leads", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
+        _ensure_column(conn, "leads", "linkedin_connect_note", "TEXT DEFAULT ''")
         _ensure_column(conn, "leads", "emailed_at", "TEXT")
         _ensure_column(conn, "leads", "unsubscribed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "leads", "verdict", "TEXT DEFAULT 'NEEDS_REVIEW'")
+        _ensure_column(conn, "leads", "mx_valid", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "leads", "maritime_verified", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "leads", "buying_signals_json", "TEXT DEFAULT '[]'")
+        _ensure_column(conn, "leads", "reject_reason", "TEXT DEFAULT ''")
         _ensure_column(conn, "audit_events", "workspace_id", "TEXT NOT NULL DEFAULT 'default'")
 
 
@@ -146,6 +159,9 @@ def row_to_shipment(row: sqlite3.Row) -> dict[str, Any]:
 def row_to_lead(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["icp_reasons"] = json.loads(d.pop("icp_reasons_json", "[]") or "[]")
+    d["buying_signals"] = json.loads(d.pop("buying_signals_json", "[]") or "[]")
+    d["mx_valid"] = bool(d.get("mx_valid", 0))
+    d["maritime_verified"] = bool(d.get("maritime_verified", 0))
     return d
 
 
